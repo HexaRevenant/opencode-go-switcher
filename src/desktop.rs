@@ -62,9 +62,11 @@ impl Dispatcher for SystemDispatcher {
     }
 }
 
+#[derive(Clone)]
 struct AccountEntry {
     slot: String,
     name: String,
+    raw_label: String,
     token: Option<Zeroizing<String>>,
     invalid: bool,
     stored: bool,
@@ -169,6 +171,7 @@ impl State {
 struct ConfirmContext {
     slot: String,
     name: String,
+    raw_label: String,
     token: RefCell<Zeroizing<String>>,
     selected_ids: Vec<DeviceId>,
     usernames: BTreeMap<String, String>,
@@ -1128,7 +1131,9 @@ fn build_loaded_accounts(
 ) -> Result<(Vec<AccountEntry>, Vec<String>), KeyringError> {
     let mut accounts = Vec::new();
     let mut invalid_names = Vec::new();
-    for StoredAccount { slot, name, token } in stored_accounts {
+    for account in stored_accounts {
+        let raw_label = account.raw_label;
+        let (slot, name, token) = (account.slot, account.name, account.token);
         if accounts
             .iter()
             .any(|account: &AccountEntry| account.slot == slot)
@@ -1149,6 +1154,7 @@ fn build_loaded_accounts(
         accounts.push(AccountEntry {
             slot,
             name,
+            raw_label,
             token,
             invalid,
             stored: true,
@@ -1230,6 +1236,28 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     }
 }
 
+fn reload_after_change(widgets: &Widgets, shared: &Rc<RefCell<State>>, new_label: Option<&str>) {
+    let snapshot = shared.borrow().selected_account().cloned();
+    load_slots(widgets, shared);
+    let stale = snapshot.is_some_and(|account| {
+        let state = shared.borrow();
+        state.selected_slot == account.slot
+            && state.accounts.iter().any(|fresh| {
+                fresh.slot == account.slot
+                    && (fresh.raw_label != new_label.unwrap_or(&account.raw_label)
+                        || fresh.token.as_deref() != account.token.as_deref())
+            })
+    });
+    if stale {
+        let mut state = shared.borrow_mut();
+        state.selected_slot.clear();
+        state.preferred_slot.clear();
+        state.revision = state.revision.wrapping_add(1);
+        drop(state);
+        rebuild_account_list(widgets, shared);
+        update_controls(widgets, shared);
+    }
+}
 fn sync_select_all(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     let all_selected = !widgets.device_checks.is_empty()
         && widgets
@@ -1469,7 +1497,7 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             update_controls(widgets, shared);
         }
         Ok(_slot) => {
-            load_slots(widgets, shared);
+            reload_after_change(widgets, shared, None);
             widgets.new_name_entry.set_text("");
             widgets.feedback_label.set_text(&format!(
                 "Account \"{}\" saved in the keyring. It has not been applied to any device.",
@@ -1593,6 +1621,7 @@ fn on_rename_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         update_controls(widgets, shared);
         return;
     }
+    let snapshot = shared.borrow().selected_account().cloned();
     let duplicate = shared.borrow().accounts.iter().any(|account| {
         account.slot != slot && account.name.trim().to_lowercase() == name.trim().to_lowercase()
     });
@@ -1602,7 +1631,24 @@ fn on_rename_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     }
     let result = {
         let mut state = shared.borrow_mut();
-        state.store.rename_account(&slot, &name)
+        let snapshot_ok = snapshot.as_ref().is_some_and(|s| {
+            state.store.load_accounts().ok().is_some_and(|accounts| {
+                let mut matches = accounts.iter().filter(|a| a.slot == s.slot);
+                matches.next().is_some_and(|a| {
+                    matches.next().is_none()
+                        && a.name == s.name
+                        && a.raw_label == s.raw_label
+                        && s.token
+                            .as_ref()
+                            .map_or(true, |e| a.token.as_str() == e.as_str())
+                })
+            })
+        });
+        if snapshot_ok {
+            state.store.rename_account(&slot, &name)
+        } else {
+            Err(KeyringError::Failed)
+        }
     };
     match result {
         Err(error) => {
@@ -1617,7 +1663,7 @@ fn on_rename_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             update_controls(widgets, shared);
         }
         Ok(()) => {
-            load_slots(widgets, shared);
+            reload_after_change(widgets, shared, Some(&name));
             widgets.rename_entry.set_text("");
             widgets.feedback_label.set_text(&format!(
                 "Selected account renamed to \"{}\". It has not been applied to any device.",
@@ -1647,7 +1693,7 @@ fn on_apply_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     if running || keyring_failed || confirm_open {
         return;
     }
-    let (slot, name, token, revision) = {
+    let (slot, name, raw_label, token, revision) = {
         let state = shared.borrow();
         let Some(account) = state.selected_account() else {
             widgets
@@ -1676,6 +1722,7 @@ fn on_apply_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         (
             account.slot.clone(),
             account.name.clone(),
+            account.raw_label.clone(),
             token,
             state.revision,
         )
@@ -1768,6 +1815,7 @@ fn on_apply_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     let context = Rc::new(ConfirmContext {
         slot,
         name,
+        raw_label,
         token: RefCell::new(token),
         selected_ids: ids,
         usernames,
@@ -1855,6 +1903,7 @@ fn on_confirm_response(
                 fresh_matches = first.is_some_and(|account| {
                     matches.next().is_none()
                         && account.name == context.name
+                        && account.raw_label == context.raw_label
                         && account.token.as_str() == token.as_str()
                 });
             }

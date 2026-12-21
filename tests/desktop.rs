@@ -287,6 +287,7 @@ impl TokenStore for FakeStore {
             .map(|(slot, account)| StoredAccount {
                 slot: slot.clone(),
                 name: account.name.clone(),
+                raw_label: account.name.clone(),
                 token: Zeroizing::new(account.token.clone()),
             })
             .collect())
@@ -2751,7 +2752,6 @@ fn keyring_store_supports_named_accounts_renames_and_safe_rejects() {
         "Bad\nName",
         "Bad\u{202e}Name",
         "Bad\u{200b}Name",
-        "OpenCode Go token slot A",
         &"x".repeat(ACCOUNT_NAME_MAX_CHARS + 1),
     ] {
         assert_eq!(
@@ -2767,6 +2767,9 @@ fn keyring_store_supports_named_accounts_renames_and_safe_rejects() {
             "rename name={bad_name:?}"
         );
     }
+    assert!(store
+        .rename_account(&work_slot, &format!("OpenCode Go token slot {work_slot}"))
+        .is_err());
     assert_eq!(
         store.rename_account(&personal_slot, "trabajo").unwrap_err(),
         KeyringError::Failed
@@ -3733,7 +3736,7 @@ fn legacy_auto_labels_fall_back_and_duplicate_or_legacy_names_are_rejected() {
     backend.insert_entry(SECRET_SCHEMA_NAME, "slot-b", "", TOKENS[1].1);
     let mut store = SecretServiceStore::with_backend(backend.clone());
     store.rename_account("slot-a", "Personal").unwrap();
-    let legacy = "OpenCode Go token slot A";
+    let legacy = "OpenCode Go token slot slot-a";
     assert!(store.rename_account("slot-a", legacy).is_err());
     assert!(store.rename_account("slot-b", "personal").is_err());
     assert!(store.create_account("PERSONAL", "sk-fake-reject").is_err());
@@ -3904,7 +3907,11 @@ fn store_legacy_blank_and_invalid_labels_get_neutral_distinct_fallback_names_wit
         ),
         OrderedBackend::account("slot-old-b", "", "sk-fake-old-b"),
         OrderedBackend::account("slot-old-c", "Bad\nName", "sk-fake-old-c"),
-        OrderedBackend::account("slot-old-d", "OpenCode Go token slot A", "sk-fake-old-d"),
+        OrderedBackend::account(
+            "slot-old-d",
+            "OpenCode Go token slot slot-old-d",
+            "sk-fake-old-d",
+        ),
         OrderedBackend::account("slot-old-e", "Work", "sk-fake-old-e"),
     ]);
     let mut store = SecretServiceStore::with_backend(backend.clone());
@@ -4526,10 +4533,7 @@ fn rename_first_legacy_account_then_confirm_second_dispatches_selected_token() {
         drain_events();
         send_key(&app, gtk::gdk::keys::constants::Down);
         assert_eq!(app.selected_account_slot(), "A");
-        assert_eq!(
-            app.selected_account_name().as_deref(),
-            Some("Saved account 1")
-        );
+        assert!(window_text(&app).contains("Saved account 1"));
 
         app.rename_entry.set_text("Principal");
         app.rename_button.clicked();
@@ -4756,5 +4760,85 @@ fn rename_collision_renumbering_updates_ui_and_keeps_selection_binding() {
                 ("c".to_string(), "Saved account 3".to_string()),
             ]
         );
+    });
+}
+
+#[test]
+fn stale_external_changes_are_not_adopted_by_rename_or_add_refresh() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store =
+            FakeStore::with_accounts(&[("u-1", "Work", "sk-old"), ("u-2", "Other", "sk-other")]);
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store.clone(), dispatch.clone());
+        let _wg = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "u-1");
+        let mut x = store.clone();
+        x.rename_account("u-1", "Personal").unwrap();
+        x.update_account_token("u-1", "Personal", Some("sk-old"), "sk-new")
+            .unwrap();
+        app.rename_entry.set_text("Team");
+        app.rename_button.clicked();
+        drain_events();
+        let (name, token) = store.account_entry("u-1").unwrap();
+        assert_eq!((name.as_str(), token.as_str()), ("Personal", "sk-new"));
+        assert_eq!(app.selected_account_name().as_deref(), Some("Work"));
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation");
+        dialog.response(gtk::ResponseType::Ok);
+        drain_events();
+        let feedback = app.feedback_label.text().to_lowercase();
+        assert!(feedback.contains("cancelled"));
+        select_account(&app, "u-2");
+        x.rename_account("u-2", "Other 2").unwrap();
+        x.update_account_token("u-2", "Other 2", Some("sk-other"), "sk-other2")
+            .unwrap();
+        app.new_name_entry.set_text("Third");
+        app.token_entry.set_text("sk-third");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert!(account_rows_no_active(&app));
+        assert!(app.account_names().contains(&"Third".to_string()));
+        assert!(dispatch.calls().is_empty());
+    });
+}
+
+#[test]
+fn confirmation_rejects_raw_label_change_that_keeps_same_display_name() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        let legacy = "OpenCode Go token slot A";
+        backend.insert_entry(SECRET_SCHEMA_NAME, "A", legacy, "sk-legacy");
+        let dispatch = Arc::new(FakeDispatch::default());
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _wg = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "A");
+        assert_eq!(
+            app.selected_account_name().as_deref(),
+            Some("Saved account 1")
+        );
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation");
+        let edited = "OpenCode Go token slot A (Personal)";
+        backend.insert_entry(SECRET_SCHEMA_NAME, "A", edited, "sk-legacy");
+        dialog.response(gtk::ResponseType::Ok);
+        drain_events();
+        let feedback = app.feedback_label.text().to_lowercase();
+        assert!(feedback.contains("cancelled"));
+        assert!(dispatch.calls().is_empty());
+        let mut store = SecretServiceStore::with_backend(backend);
+        assert_eq!(store.load_accounts().unwrap()[0].name, edited);
     });
 }

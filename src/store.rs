@@ -81,21 +81,17 @@ pub fn normalize_account_name(name: &str) -> Result<String, NameProblem> {
     Ok(trimmed.to_string())
 }
 
-fn is_legacy_auto_label(label: &str) -> bool {
-    label.trim().starts_with(LEGACY_LABEL_PREFIX)
+fn is_legacy_auto_label(slot: &str, label: &str) -> bool {
+    label.trim().strip_prefix(LEGACY_LABEL_PREFIX) == Some(slot)
 }
 
 fn explicit_account_name(name: &str) -> Result<String, KeyringError> {
-    let normalized = normalize_account_name(name).map_err(|_| KeyringError::Failed)?;
-    if is_legacy_auto_label(&normalized) {
-        return Err(KeyringError::Failed);
-    }
-    Ok(normalized)
+    normalize_account_name(name).map_err(|_| KeyringError::Failed)
 }
 
-fn classify_label(label: &str) -> Option<String> {
+fn classify_label(slot: &str, label: &str) -> Option<String> {
     let trimmed = label.trim();
-    if trimmed.is_empty() || is_legacy_auto_label(trimmed) {
+    if trimmed.is_empty() || is_legacy_auto_label(slot, trimmed) {
         return None;
     }
     normalize_account_name(trimmed).ok()
@@ -142,6 +138,7 @@ impl std::error::Error for KeyringError {}
 pub struct StoredAccount {
     pub slot: String,
     pub name: String,
+    pub raw_label: String,
     pub token: Zeroizing<String>,
 }
 
@@ -296,9 +293,9 @@ impl<B: KeyringBackend> SecretServiceStore<B> {
             }
             let text = std::str::from_utf8(&item.secret).map_err(|_| KeyringError::Failed)?;
             raw.push(RawAccount {
-                slot,
+                slot: slot.clone(),
                 name: String::new(),
-                explicit_name: classify_label(&item.label),
+                explicit_name: classify_label(&slot, &item.label),
                 raw_label: item.label,
                 token: Zeroizing::new(text.to_owned()),
             });
@@ -340,6 +337,7 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
             .map(|account| StoredAccount {
                 slot: account.slot,
                 name: account.name,
+                raw_label: account.raw_label,
                 token: account.token,
             })
             .collect())
@@ -391,6 +389,9 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
 
     fn rename_account(&mut self, slot: &str, name: &str) -> Result<(), KeyringError> {
         let normalized = explicit_account_name(name)?;
+        if is_legacy_auto_label(slot, &normalized) {
+            return Err(KeyringError::Failed);
+        }
         let raw = self.raw_accounts()?;
         if !raw.iter().any(|account| account.slot == slot) {
             return Err(KeyringError::Failed);
