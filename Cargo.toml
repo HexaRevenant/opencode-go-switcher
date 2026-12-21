@@ -1,0 +1,19 @@
+[package]
+name = "opencode-go-switcher"
+version = "0.1.0"
+edition = "2021"
+description = "Native OpenCode Go credential switcher"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+zeroize = "1"
+tempfile = "3"
+wait-timeout = "0.2"
+gtk = { version = "=0.18.2", optional = true }
+secret-service = { version = "=6.0.0", features = ["crypto-rust"], optional = true }
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gtk", "dep:secret-service"]

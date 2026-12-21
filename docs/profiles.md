@@ -1,11 +1,18 @@
 # Per-device OpenCode Go receiver
 
-`receiver.py` updates the stored OpenCode Go credential on one device for the
-existing Pi, Gentle Shell, and Hermes profiles under the user's home. It is a
-single stdlib-only Python 3 file: copy or run it directly, locally or over a
-future SSH dispatch layer, without installing this application.
+The receiver protocol has two implementations. The Rust local receiver in
+`src/receiver.rs` runs inside the controller for local updates and never
+invokes Python. The unchanged `receiver.py` is the stdlib-only Python 3 remote
+payload sent over SSH stdin and the conformance reference for the same
+protocol.
 
-## Quick path
+Both update the stored OpenCode Go credential on one device for the existing
+Pi, Gentle Shell, and Hermes profiles under a supplied home and emit the same
+fixed JSON report, exit codes, and per-client reasons. The Rust implementation
+is scoped to POSIX local updates; remote targets keep using `receiver.py` on
+their own Python runtime.
+
+## Quick path (remote payload / reference CLI)
 
 ```sh
 printf '%s\n' '<selected-opencode-go-token>' | python3 receiver.py
@@ -36,6 +43,42 @@ code such as `updated`, `shared_with_pi`, `profile_missing`,
 `config_invalid`, `not_regular_file`, `file_too_large`, `not_attempted`, or
 `internal_error`. The JSON never contains paths, tokens, exception text, or
 unbounded input.
+
+## Rust local receiver
+
+The Cargo library crate exposes the local receiver for the desktop controller
+and future SSH dispatcher:
+
+```rust
+use opencode_go_switcher::receiver::{apply, valid_token, Report, ReportResult};
+
+let report: Report = apply(home, token);
+if report.is_consistent() && report.result == ReportResult::Updated {
+    // all three clients updated
+}
+```
+
+| API | Contract |
+|-----|----------|
+| `apply(home: &Path, token: &str) -> Report` | Validates `token` and updates existing Pi, Gentle Shell, and Hermes profiles under `home`. Returns the fixed typed report; rejected input and per-client failures never raise and never echo tokens, paths, or raw error text. |
+| `valid_token(token: &str) -> bool` | Exact ASCII token format: 1–512 bytes from `A-Z a-z 0-9 . _ ~ + / : @ = -`. |
+| `Report`, `Clients`, `ClientReport` | Serde typed report with `schema`, `ok`, `result`, `exit_code`, and `clients` (`pi`, `gentle_shell`, `hermes`). `#[serde(deny_unknown_fields)]` rejects extra fields. |
+| `Schema`, `ReportResult`, `Status`, `Reason` | Typed enums for strict parsing by the fleet/SSH layer: fixed schema, results, statuses, and every per-client reason code listed below. Unknown values fail deserialization. |
+| `Report::is_consistent()` | Checks `ok`, `exit_code`, and the result/status relation for strict dispatch parsing. `ReportResult::exit_code()` returns the protocol exit code `0`–`4`. |
+| Constants | `SCHEMA`, `MAX_TOKEN_BYTES`, `MAX_FILE_BYTES`, `PROVIDER_ID`, `HERMES_ENV_KEY`. |
+
+### Remote payload vs Rust local
+
+| Use | Implementation | Notes |
+|-----|----------------|-------|
+| Local controller (Legion) | Rust `receiver::apply` | In-process POSIX local update; no Python on the controller; same report protocol. |
+| Remote SSH targets | Unchanged `receiver.py` on stdin | Existing self-contained remote Python payload; strict SSH dispatch sends the token line plus this payload. Also the conformance reference for the Rust implementation. |
+
+The Cargo package uses `serde` with derive, `serde_json` with `preserve_order`,
+`zeroize`, `tempfile`, and `wait-timeout` for future SSH dispatch. Its default
+`desktop` feature adds `gtk =0.18.2` and `secret-service =6.0.0` with
+`crypto-rust`; receiver tests run with `--no-default-features` so those desktop
+crates are not built.
 
 ## Profiles and credential precedence
 
@@ -81,9 +124,10 @@ POSIX, inherited Windows ACLs).
   affected client (and Hermes gateway) or open a new session/reload after
   switching. This receiver does not signal processes or verify live requests.
 
-## Dispatch interface for T2
+## Remote payload dispatch interface
 
-Import the module directly (it has no third-party or local imports) and call:
+Remote SSH dispatch imports the unchanged module directly (it has no
+third-party or local imports) and calls:
 
 ```python
 report = receiver.apply_key(token: str, home=None) -> dict
@@ -102,7 +146,8 @@ report = receiver.apply_key(token: str, home=None) -> dict
 A dispatcher should send the key on stdin only, never in argv or environment,
 parse the JSON line, and treat exit `0` as complete, `4` as partial, and any
 other nonzero as not complete. This module makes no network calls and has no
-UI or SSH logic.
+UI or SSH logic. The Rust controller uses `receiver::apply` locally and sends
+this unchanged payload to remote devices over SSH.
 
 ## Verification
 
@@ -111,4 +156,9 @@ never read or write a real home or real credentials:
 
 ```sh
 python3 -B -m unittest discover -s tests -p 'test_receiver.py' -v
+CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
+  cargo test --no-default-features --test receiver
+CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
+  cargo test --locked --no-default-features
+cargo fmt --check
 ```

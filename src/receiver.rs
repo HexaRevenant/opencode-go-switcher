@@ -1,0 +1,826 @@
+//! Per-device OpenCode Go credential receiver.
+//!
+//! This module is the Rust local implementation of the receiver protocol. It
+//! updates existing Pi, Gentle Shell, and Hermes profiles under a caller
+//! supplied home directory without printing or returning the token.
+//!
+//! The protocol is the same as the shipped Python remote payload
+//! (`receiver.py`): `apply` validates one token, updates only the existing
+//! `opencode-go` credential entries, and returns a fixed typed [`Report`].
+//! Reports contain only fixed statuses and reason codes; they never contain
+//! tokens, paths, or raw error text.
+
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+use std::fmt;
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path};
+use zeroize::Zeroizing;
+
+pub const SCHEMA: &str = "opencode-go-switcher.receiver.v1";
+pub const MAX_TOKEN_BYTES: usize = 512;
+pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const PROVIDER_ID: &str = "opencode-go";
+pub const HERMES_ENV_KEY: &str = "OPENCODE_GO_API_KEY";
+
+const HERMES_ENV_KEY_CF: &str = "opencode_go_api_key";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Schema {
+    #[serde(rename = "opencode-go-switcher.receiver.v1")]
+    V1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReportResult {
+    #[serde(rename = "updated")]
+    Updated,
+    #[serde(rename = "partial")]
+    Partial,
+    #[serde(rename = "failed")]
+    Failed,
+    #[serde(rename = "no_profiles")]
+    NoProfiles,
+    #[serde(rename = "invalid_input")]
+    InvalidInput,
+}
+
+impl ReportResult {
+    pub fn exit_code(self) -> u8 {
+        match self {
+            ReportResult::Updated => 0,
+            ReportResult::Failed => 1,
+            ReportResult::InvalidInput => 2,
+            ReportResult::NoProfiles => 3,
+            ReportResult::Partial => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Status {
+    #[serde(rename = "updated")]
+    Updated,
+    #[serde(rename = "skipped")]
+    Skipped,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Reason {
+    #[serde(rename = "updated")]
+    Updated,
+    #[serde(rename = "shared_with_pi")]
+    SharedWithPi,
+    #[serde(rename = "profile_missing")]
+    ProfileMissing,
+    #[serde(rename = "linked_to_missing_pi")]
+    LinkedToMissingPi,
+    #[serde(rename = "corrupt_json")]
+    CorruptJson,
+    #[serde(rename = "corrupt_env")]
+    CorruptEnv,
+    #[serde(rename = "ambiguous_credential")]
+    AmbiguousCredential,
+    #[serde(rename = "ambiguous_env_key")]
+    AmbiguousEnvKey,
+    #[serde(rename = "symlink_refused")]
+    SymlinkRefused,
+    #[serde(rename = "unsupported_custom_home")]
+    UnsupportedCustomHome,
+    #[serde(rename = "config_invalid")]
+    ConfigInvalid,
+    #[serde(rename = "shared_profile_failed")]
+    SharedProfileFailed,
+    #[serde(rename = "not_attempted")]
+    NotAttempted,
+    #[serde(rename = "read_failed")]
+    ReadFailed,
+    #[serde(rename = "write_failed")]
+    WriteFailed,
+    #[serde(rename = "not_a_directory")]
+    NotADirectory,
+    #[serde(rename = "not_regular_file")]
+    NotRegularFile,
+    #[serde(rename = "file_too_large")]
+    FileTooLarge,
+    #[serde(rename = "internal_error")]
+    InternalError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientReport {
+    pub status: Status,
+    pub reason: Reason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clients {
+    pub pi: ClientReport,
+    pub gentle_shell: ClientReport,
+    pub hermes: ClientReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    pub schema: Schema,
+    pub ok: bool,
+    pub result: ReportResult,
+    pub exit_code: u8,
+    pub clients: Clients,
+}
+
+impl Report {
+    /// Validate the fixed report invariants used by strict dispatch parsers.
+    ///
+    /// This checks `ok`, `exit_code`, and the relation between the top-level
+    /// result and per-client statuses. Serde's typed enums and
+    /// `deny_unknown_fields` reject unknown schemas, statuses, reasons, and
+    /// extra fields during deserialization.
+    pub fn is_consistent(&self) -> bool {
+        if self.ok != (self.result == ReportResult::Updated) {
+            return false;
+        }
+        if self.exit_code != self.result.exit_code() {
+            return false;
+        }
+        let clients = [
+            &self.clients.pi,
+            &self.clients.gentle_shell,
+            &self.clients.hermes,
+        ];
+        if self.result == ReportResult::InvalidInput {
+            return clients.iter().all(|client| {
+                client.status == Status::Skipped && client.reason == Reason::NotAttempted
+            });
+        }
+        let has_updated = clients
+            .iter()
+            .any(|client| client.status == Status::Updated);
+        let has_failed = clients.iter().any(|client| client.status == Status::Failed);
+        let expected = if has_updated && has_failed {
+            ReportResult::Partial
+        } else if has_failed {
+            ReportResult::Failed
+        } else if has_updated {
+            ReportResult::Updated
+        } else {
+            ReportResult::NoProfiles
+        };
+        self.result == expected
+    }
+}
+
+/// Return true when `token` matches the receiver's strict ASCII token format.
+pub fn valid_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_TOKEN_BYTES
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b':' | b'@' | b'='
+                )
+        })
+}
+
+/// Validate `token` and update existing profiles under `home`.
+///
+/// Returns the fixed typed report; rejected input and per-client failures
+/// never raise and never echo the token or filesystem paths.
+pub fn apply(home: &Path, token: &str) -> Report {
+    if !valid_token(token) {
+        return invalid_report();
+    }
+    let (pi_result, pi_dir_exists) = process_pi(home, token);
+    let gentle_result = process_gentle(home, token, &pi_result, pi_dir_exists);
+    let hermes_result = process_hermes(home, token);
+    build_report(Clients {
+        pi: pi_result,
+        gentle_shell: gentle_result,
+        hermes: hermes_result,
+    })
+}
+
+fn invalid_report() -> Report {
+    let skipped = ClientReport {
+        status: Status::Skipped,
+        reason: Reason::NotAttempted,
+    };
+    Report {
+        schema: Schema::V1,
+        ok: false,
+        result: ReportResult::InvalidInput,
+        exit_code: ReportResult::InvalidInput.exit_code(),
+        clients: Clients {
+            pi: skipped.clone(),
+            gentle_shell: skipped.clone(),
+            hermes: skipped,
+        },
+    }
+}
+
+fn build_report(clients: Clients) -> Report {
+    let statuses = [
+        clients.pi.status,
+        clients.gentle_shell.status,
+        clients.hermes.status,
+    ];
+    let has_updated = statuses.contains(&Status::Updated);
+    let has_failed = statuses.contains(&Status::Failed);
+    let result = if has_failed && has_updated {
+        ReportResult::Partial
+    } else if has_failed {
+        ReportResult::Failed
+    } else if has_updated {
+        ReportResult::Updated
+    } else {
+        ReportResult::NoProfiles
+    };
+    Report {
+        schema: Schema::V1,
+        ok: result == ReportResult::Updated,
+        result,
+        exit_code: result.exit_code(),
+        clients,
+    }
+}
+
+fn client(status: Status, reason: Reason) -> ClientReport {
+    ClientReport { status, reason }
+}
+
+fn updated() -> ClientReport {
+    client(Status::Updated, Reason::Updated)
+}
+
+fn skipped(reason: Reason) -> ClientReport {
+    client(Status::Skipped, reason)
+}
+
+fn failed(reason: Reason) -> ClientReport {
+    client(Status::Failed, reason)
+}
+
+fn lstat_or_none(path: &Path) -> Result<Option<fs::Metadata>, Reason> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(_) => Err(Reason::ReadFailed),
+    }
+}
+
+fn ensure_safe_profile_dir(path: &Path, home: &Path) -> Result<bool, Reason> {
+    let relative = path
+        .strip_prefix(home)
+        .map_err(|_| Reason::SymlinkRefused)?;
+    let mut current = home.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(Reason::SymlinkRefused);
+        };
+        current.push(part);
+        let Some(info) = lstat_or_none(&current)? else {
+            return Ok(false);
+        };
+        let file_type = info.file_type();
+        if file_type.is_symlink() {
+            return Err(Reason::SymlinkRefused);
+        }
+        if !file_type.is_dir() {
+            return Err(Reason::NotADirectory);
+        }
+    }
+    Ok(true)
+}
+
+fn is_alias_path(path: &Path, target: &Path) -> bool {
+    if fs::symlink_metadata(path).is_err() {
+        return false;
+    }
+    if fs::metadata(path).is_err() {
+        return false;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(target)) {
+        (Ok(path), Ok(target)) => path == target,
+        _ => false,
+    }
+}
+
+fn read_optional_regular(path: &Path) -> Result<Option<Vec<u8>>, Reason> {
+    let Some(info) = lstat_or_none(path)? else {
+        return Ok(None);
+    };
+    let file_type = info.file_type();
+    if file_type.is_symlink() {
+        return Err(Reason::SymlinkRefused);
+    }
+    if !file_type.is_file() {
+        return Err(Reason::NotRegularFile);
+    }
+    if info.len() > MAX_FILE_BYTES as u64 {
+        return Err(Reason::FileTooLarge);
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Reason::ReadFailed),
+    };
+    let mut data = Vec::new();
+    let limit = (MAX_FILE_BYTES + 1) as u64;
+    file.take(limit)
+        .read_to_end(&mut data)
+        .map_err(|_| Reason::ReadFailed)?;
+    if data.len() > MAX_FILE_BYTES {
+        return Err(Reason::FileTooLarge);
+    }
+    Ok(Some(data))
+}
+
+fn atomic_write(path: &Path, content: &[u8]) -> Result<(), Reason> {
+    let parent = path.parent().ok_or(Reason::WriteFailed)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".tmp-")
+        .tempfile_in(parent)
+        .map_err(|_| Reason::WriteFailed)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| Reason::WriteFailed)?;
+    temp.as_file_mut()
+        .write_all(content)
+        .map_err(|_| Reason::WriteFailed)?;
+    temp.as_file().sync_all().map_err(|_| Reason::WriteFailed)?;
+    temp.persist(path).map_err(|_| Reason::WriteFailed)?;
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+struct UniqueValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+struct UniqueVisitor;
+
+impl<'de> Visitor<'de> for UniqueVisitor {
+    type Value = UniqueValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Value::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Value::Number(Number::from(value))))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Value::Number(Number::from(value))))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Number::from_f64(value)
+            .map(|number| UniqueValue(Value::Number(number)))
+            .ok_or_else(|| E::custom("non-finite number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Value::String(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Value::String(value)))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueValue(Value::Null))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        UniqueValue::deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        while let Some(value) = sequence.next_element::<UniqueValue>()? {
+            values.push(value.0);
+        }
+        Ok(UniqueValue(Value::Array(values)))
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut map = Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if map.contains_key(&key) {
+                return Err(de::Error::custom("duplicate key"));
+            }
+            let value = access.next_value::<UniqueValue>()?;
+            map.insert(key, value.0);
+        }
+        Ok(UniqueValue(Value::Object(map)))
+    }
+}
+
+fn parse_json_object(raw: &[u8], reason: Reason) -> Result<Map<String, Value>, Reason> {
+    let raw = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &raw[3..]
+    } else {
+        raw
+    };
+    if raw.contains(&0) {
+        return Err(reason);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| reason)?;
+    if text.trim().is_empty() {
+        return Err(reason);
+    }
+    let unique: UniqueValue = serde_json::from_str(text).map_err(|_| reason)?;
+    match unique.0 {
+        Value::Object(map) => Ok(map),
+        _ => Err(reason),
+    }
+}
+
+fn validate_credentials(data: &Map<String, Value>) -> Result<(), Reason> {
+    for credential in data.values() {
+        let object = credential.as_object().ok_or(Reason::CorruptJson)?;
+        let kind = object.get("type").and_then(Value::as_str);
+        match kind {
+            Some("api_key") => {
+                if let Some(key) = object.get("key") {
+                    if !key.is_string() {
+                        return Err(Reason::CorruptJson);
+                    }
+                }
+                if let Some(env) = object.get("env") {
+                    let env = env.as_object().ok_or(Reason::CorruptJson)?;
+                    if env.values().any(|value| !value.is_string()) {
+                        return Err(Reason::CorruptJson);
+                    }
+                }
+            }
+            Some("oauth") => {
+                if !object.get("access").is_some_and(Value::is_string)
+                    || !object.get("refresh").is_some_and(Value::is_string)
+                {
+                    return Err(Reason::CorruptJson);
+                }
+                let valid_expires = match object.get("expires") {
+                    Some(Value::Number(number)) => number.as_f64().is_some_and(f64::is_finite),
+                    _ => false,
+                };
+                if !valid_expires {
+                    return Err(Reason::CorruptJson);
+                }
+            }
+            _ => return Err(Reason::CorruptJson),
+        }
+    }
+    Ok(())
+}
+
+fn update_auth_json(auth_path: &Path, token: &str) -> Result<(), Reason> {
+    let raw = read_optional_regular(auth_path)?;
+    let mut data = match raw {
+        Some(raw) => parse_json_object(&raw, Reason::CorruptJson)?,
+        None => Map::new(),
+    };
+    validate_credentials(&data)?;
+    let mut credential = Map::new();
+    credential.insert("type".to_string(), Value::String("api_key".to_string()));
+    credential.insert("key".to_string(), Value::String(token.to_owned()));
+    data.insert(PROVIDER_ID.to_string(), Value::Object(credential));
+    let content =
+        serde_json::to_string_pretty(&Value::Object(data)).map_err(|_| Reason::InternalError)?;
+    atomic_write(auth_path, Zeroizing::new(content).as_bytes())
+}
+
+fn process_pi(home: &Path, token: &str) -> (ClientReport, bool) {
+    let pi_dir = home.join(".pi").join("agent");
+    let exists = match ensure_safe_profile_dir(&pi_dir, home) {
+        Ok(exists) => exists,
+        Err(reason) => return (failed(reason), false),
+    };
+    if !exists {
+        return (skipped(Reason::ProfileMissing), false);
+    }
+    match update_auth_json(&pi_dir.join("auth.json"), token) {
+        Ok(()) => (updated(), true),
+        Err(reason) => (failed(reason), true),
+    }
+}
+
+fn shared_with_pi(pi_result: &ClientReport) -> ClientReport {
+    match pi_result.status {
+        Status::Updated => client(Status::Updated, Reason::SharedWithPi),
+        Status::Failed => client(Status::Failed, Reason::SharedProfileFailed),
+        Status::Skipped => client(Status::Skipped, Reason::LinkedToMissingPi),
+    }
+}
+
+enum GentleMode {
+    Default,
+    Link,
+    Custom,
+}
+
+fn gentle_config_mode(gentle_root: &Path) -> Result<GentleMode, Reason> {
+    let Some(root_info) = lstat_or_none(gentle_root)? else {
+        return Ok(GentleMode::Default);
+    };
+    let root_type = root_info.file_type();
+    if root_type.is_symlink() {
+        return Ok(GentleMode::Default);
+    }
+    if !root_type.is_dir() {
+        return Err(Reason::NotADirectory);
+    }
+    let config_path = gentle_root.join("config.json");
+    let Some(config_info) = lstat_or_none(&config_path)? else {
+        return Ok(GentleMode::Default);
+    };
+    let config_type = config_info.file_type();
+    if config_type.is_symlink() {
+        return Err(Reason::SymlinkRefused);
+    }
+    if !config_type.is_file() {
+        return Err(Reason::NotRegularFile);
+    }
+    let Some(raw) = read_optional_regular(&config_path)? else {
+        return Ok(GentleMode::Default);
+    };
+    let data = parse_json_object(&raw, Reason::ConfigInvalid)?;
+    let Some(value) = data.get("home") else {
+        return Ok(GentleMode::Default);
+    };
+    let Some(value) = value.as_str() else {
+        return Err(Reason::ConfigInvalid);
+    };
+    match value {
+        "isolated" | "default" => Ok(GentleMode::Default),
+        "link" => Ok(GentleMode::Link),
+        "" => Err(Reason::ConfigInvalid),
+        _ => Ok(GentleMode::Custom),
+    }
+}
+
+fn process_gentle(
+    home: &Path,
+    token: &str,
+    pi_result: &ClientReport,
+    pi_dir_exists: bool,
+) -> ClientReport {
+    let gentle_root = home.join(".gentle-shell");
+    let gentle_dir = gentle_root.join("agent");
+    let pi_dir = home.join(".pi").join("agent");
+    let mode = match gentle_config_mode(&gentle_root) {
+        Ok(mode) => mode,
+        Err(reason) => return failed(reason),
+    };
+    match mode {
+        GentleMode::Link => return shared_with_pi(pi_result),
+        GentleMode::Custom => return failed(Reason::UnsupportedCustomHome),
+        GentleMode::Default => {}
+    }
+    if pi_dir_exists && is_alias_path(&gentle_dir, &pi_dir) {
+        return shared_with_pi(pi_result);
+    }
+    let exists = match ensure_safe_profile_dir(&gentle_dir, home) {
+        Ok(exists) => exists,
+        Err(reason) => return failed(reason),
+    };
+    if !exists {
+        return skipped(Reason::ProfileMissing);
+    }
+    let auth_path = gentle_dir.join("auth.json");
+    match lstat_or_none(&auth_path) {
+        Ok(Some(info)) if info.file_type().is_symlink() => {
+            let pi_auth = pi_dir.join("auth.json");
+            if pi_dir_exists && is_alias_path(&auth_path, &pi_auth) {
+                return shared_with_pi(pi_result);
+            }
+            return failed(Reason::SymlinkRefused);
+        }
+        Ok(_) => {}
+        Err(reason) => return failed(reason),
+    }
+    match update_auth_json(&auth_path, token) {
+        Ok(()) => updated(),
+        Err(reason) => failed(reason),
+    }
+}
+
+enum TargetName {
+    None,
+    Target,
+    Ambiguous,
+}
+
+fn check_quoted_value(value: &str) -> Result<(), Reason> {
+    let stripped = value.trim_start_matches(|c| c == ' ' || c == '\t');
+    let Some(quote) = stripped.chars().next().filter(|c| *c == '\'' || *c == '"') else {
+        return Ok(());
+    };
+    let mut escaped = false;
+    let mut close_index = None;
+    for (index, character) in stripped.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == quote {
+            close_index = Some(index);
+            break;
+        }
+    }
+    let Some(close_index) = close_index else {
+        return Err(Reason::CorruptEnv);
+    };
+    let trailer = stripped[close_index + 1..].trim();
+    if !trailer.is_empty() && !trailer.starts_with('#') {
+        return Err(Reason::CorruptEnv);
+    }
+    Ok(())
+}
+
+fn target_name(name_part: &str) -> TargetName {
+    let mut stripped = name_part.trim();
+    if stripped.starts_with("export") {
+        let rest = &stripped[6..];
+        if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+            stripped = rest.trim();
+        }
+    }
+    if stripped.is_empty() {
+        return TargetName::None;
+    }
+    if stripped.contains('\'') || stripped.contains('"') {
+        let trimmed = stripped.trim_matches(|c| c == '\'' || c == '"');
+        if trimmed.to_lowercase() == HERMES_ENV_KEY_CF {
+            return TargetName::Ambiguous;
+        }
+        return TargetName::None;
+    }
+    if stripped.to_lowercase() == HERMES_ENV_KEY_CF {
+        TargetName::Target
+    } else {
+        TargetName::None
+    }
+}
+
+fn has_lone_cr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' {
+            if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                index += 2;
+                continue;
+            }
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn split_env_lines(text: &str) -> Vec<(&str, &str)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        if character == '\n' {
+            let line = &text[start..index + 1];
+            if let Some(body) = line.strip_suffix("\r\n") {
+                lines.push((body, "\r\n"));
+            } else {
+                lines.push((&line[..line.len() - 1], "\n"));
+            }
+            start = index + 1;
+        }
+    }
+    if start < text.len() {
+        lines.push((&text[start..], ""));
+    }
+    lines
+}
+
+fn update_hermes_env(raw: Option<&[u8]>, token: &str) -> Result<Zeroizing<String>, Reason> {
+    let Some(raw) = raw else {
+        return Ok(Zeroizing::new(format!("{HERMES_ENV_KEY}={token}\n")));
+    };
+    let (had_bom, body) = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (true, &raw[3..])
+    } else {
+        (false, raw)
+    };
+    if body.contains(&0) {
+        return Err(Reason::CorruptEnv);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| Reason::CorruptEnv)?;
+    if has_lone_cr(text) {
+        return Err(Reason::CorruptEnv);
+    }
+    let mut lines = split_env_lines(text);
+    let mut target_index = None;
+    for (index, (line_body, _ending)) in lines.iter().enumerate() {
+        let stripped = line_body.trim_start_matches(|c| c == ' ' || c == '\t');
+        if stripped.is_empty() || stripped.starts_with('#') || !line_body.contains('=') {
+            continue;
+        }
+        let (name_part, value_part) = match line_body.split_once('=') {
+            Some(parts) => parts,
+            None => continue,
+        };
+        check_quoted_value(value_part)?;
+        match target_name(name_part) {
+            TargetName::Ambiguous => return Err(Reason::AmbiguousEnvKey),
+            TargetName::Target => {
+                if target_index.is_some() {
+                    return Err(Reason::AmbiguousEnvKey);
+                }
+                target_index = Some(index);
+            }
+            TargetName::None => {}
+        }
+    }
+    let new_line = Zeroizing::new(format!("{HERMES_ENV_KEY}={token}"));
+    let mut result = if let Some(index) = target_index {
+        let ending = lines[index].1;
+        lines[index] = (new_line.as_str(), ending);
+        lines
+            .into_iter()
+            .map(|(line, ending)| format!("{line}{ending}"))
+            .collect::<String>()
+    } else if lines.is_empty() {
+        format!("{}\n", new_line.as_str())
+    } else {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        if text.ends_with('\n') {
+            format!("{text}{}{newline}", new_line.as_str())
+        } else {
+            format!("{text}{newline}{}{newline}", new_line.as_str())
+        }
+    };
+    if had_bom {
+        result.insert(0, '\u{feff}');
+    }
+    Ok(Zeroizing::new(result))
+}
+
+fn process_hermes(home: &Path, token: &str) -> ClientReport {
+    let hermes_dir = home.join(".hermes");
+    let exists = match ensure_safe_profile_dir(&hermes_dir, home) {
+        Ok(exists) => exists,
+        Err(reason) => return failed(reason),
+    };
+    if !exists {
+        return skipped(Reason::ProfileMissing);
+    }
+    let env_path = hermes_dir.join(".env");
+    let result = (|| -> Result<(), Reason> {
+        let raw = read_optional_regular(&env_path)?;
+        let content = update_hermes_env(raw.as_deref(), token)?;
+        atomic_write(&env_path, content.as_bytes())
+    })();
+    match result {
+        Ok(()) => updated(),
+        Err(reason) => failed(reason),
+    }
+}
