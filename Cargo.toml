@@ -5,6 +5,11 @@ edition = "2021"
 description = "Native OpenCode Go credential switcher"
 publish = false
 
+[[bin]]
+name = "opencode-go-switcher"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

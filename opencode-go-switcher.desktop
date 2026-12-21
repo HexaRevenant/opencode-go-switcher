@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCode Go Switcher
+Comment=Switch the OpenCode Go credential for Pi, Gentle Shell, and Hermes
+Exec=/absolute/path/to/opencode-go-switcher/target/release/opencode-go-switcher
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
