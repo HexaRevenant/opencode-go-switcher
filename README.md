@@ -38,9 +38,9 @@ The app opens with no saved selection and never applies automatically.
 | Desktop runtime | `/usr/bin/python3` with PyGObject, GTK 3, and libsecret (`Secret` 1) on Legion. |
 | Keyring | A Secret Service provider (for example GNOME Keyring) with the default collection available and unlocked. If it is missing, locked, or denied, the window shows safe feedback and a **Retry** button; there is no plaintext file fallback. |
 | SSH | OpenSSH client on Legion, key-based noninteractive auth, and every selected target host key already trusted in `known_hosts` before use. Calls use `BatchMode=yes`, `StrictHostKeyChecking=yes`, agent/X11/forwarding disabled, and fixed timeouts. This app never scans or edits `known_hosts`. |
-| Users | Leave username entries empty to use `~/.ssh/config` or the OpenSSH default login, or enter a validated override per logical device. One override covers both `.60` and `.77`. |
+| Users | Leave username entries empty to use `~/.ssh/config` or the OpenSSH default login, or enter a validated override per logical device. One override applies per logical device. |
 | Remote hosts | No app install is needed: remote `python3` on POSIX/macOS targets (Hexatron, Mac mini, Legion fallback, unnamed machine) and the fixed `py -3` launcher on Windows, plus the existing Pi/Gentle Shell/Hermes profiles for that user. |
-| Device labels | Labels for `.31`, `.42`, `.17`, `.149`, and `.60/.77` (Hexatron, Windows, Mac mini, Legion, Unnamed machine) are design assumptions, not verified identities. Reachability is not checked and no online status is shown. |
+| Device labels | Labels for `.31`, `.42`, `.17`, `.149`, and `.77` (Hexatron, Windows, Mac mini, Legion, Unnamed machine) are design assumptions, not verified identities. Only `.77` is configured for the unnamed device; `.60` is not accepted or contacted. Reachability is not checked and no online status is shown. |
 
 ## Storage, safety, and limits
 
@@ -57,7 +57,7 @@ Restart Pi, Gentle Shell, Hermes, and any running Hermes gateway or daemon (or o
 
 ## Related docs
 
-- [docs/fleet.md](docs/fleet.md) — fixed six-address / five-device inventory, SSH safety, dual-address `.60/.77` preflight, and report contract.
+- [docs/fleet.md](docs/fleet.md) — fixed five-address / five-device inventory, SSH safety, direct `.77` dispatch, and report contract.
 - [docs/profiles.md](docs/profiles.md) — exact Pi, Gentle Shell, and Hermes storage locations, precedence, receiver validation, and limitations.
 
 ## Verification

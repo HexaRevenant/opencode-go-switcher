@@ -47,7 +47,7 @@ INVENTORY = {
     "windows": ("Windows", ["192.168.1.42"]),
     "mac-mini": ("Mac mini", ["192.168.1.17"]),
     "legion": ("Legion", ["192.168.1.149"]),
-    "unnamed": ("Unnamed machine", ["192.168.1.60", "192.168.1.77"]),
+    "unnamed": ("Unnamed machine", ["192.168.1.77"]),
 }
 
 
@@ -230,10 +230,17 @@ destination = args[index]
 remote_command = " ".join(args[index + 1:])
 stdin_data = sys.stdin.buffer.read()
 token = stdin_data.split(b"\n", 1)[0].decode("ascii", "replace") if stdin_data else ""
+host_key_alias = None
+for pos, value in enumerate(options):
+    if value == "-o" and pos + 1 < len(options):
+        option = options[pos + 1]
+        if option.startswith("HostKeyAlias="):
+            host_key_alias = option.split("=", 1)[1]
 entry = {
     "destination": destination,
     "user": user,
     "kind": "dispatch" if stdin_data else "preflight",
+    "host_key_alias": host_key_alias,
     "token_in_argv": bool(token) and any(token in arg for arg in args),
     "token_in_env": bool(token) and any(token in value for value in os.environ.values()),
 }
@@ -399,19 +406,20 @@ class AppTest(unittest.TestCase):
         self.assertEqual(list(app.device_checks), ALL_IDS)
         self.assertEqual(len(app.device_checks), 5)
         unnamed_label = app.device_checks["unnamed"].get_label()
-        self.assertIn("192.168.1.60", unnamed_label)
         self.assertIn("192.168.1.77", unnamed_label)
-        self.assertEqual(
-            sum("192.168.1.60" in c.get_label() for c in app.device_checks.values()),
-            1,
-        )
+        self.assertNotIn("192.168.1.60", unnamed_label)
         self.assertEqual(
             sum("192.168.1.77" in c.get_label() for c in app.device_checks.values()),
             1,
         )
+        self.assertEqual(
+            sum("192.168.1.60" in c.get_label() for c in app.device_checks.values()),
+            0,
+        )
         texts = self.window_texts(app)
         self.assertNotIn(DESCRIPTION, texts)
         joined = "\n".join(texts)
+        self.assertNotIn("192.168.1.60", joined)
         self.assertNotIn("aplicación", joined)
         self.assertNotIn("Requiere confiar", joined)
         self.assertIn("over SSH", joined)
@@ -739,8 +747,9 @@ class AppTest(unittest.TestCase):
         drain_events()
         joined = "\n".join(collect_label_texts(app.confirm_dialog))
         self.assertIn(
-            "Unnamed machine — 192.168.1.60 / 192.168.1.77", joined
+            "Unnamed machine — 192.168.1.77", joined
         )
+        self.assertNotIn("192.168.1.60", joined)
         self.assertIn("SSH username: carol", joined)
         self.assertIn("local controller", joined)
         app.confirm_dialog.response(Gtk.ResponseType.OK)
@@ -870,8 +879,8 @@ class AppTest(unittest.TestCase):
             app.results_grid.get_child_at(column, 4).get_text()
             for column in range(5)
         ]
-        self.assertIn("192.168.1.60 / 192.168.1.77", unnamed[0])
-        self.assertIn("192.168.1.77", unnamed[0])
+        self.assertIn("Unnamed machine — 192.168.1.77", unnamed[0])
+        self.assertNotIn("192.168.1.60", unnamed[0])
         self.assertEqual(unnamed[2], "Skipped — linked Pi profile missing")
         self.assertEqual(unnamed[4], "No profiles found")
         restart = app.result_restart.get_text()
@@ -885,6 +894,27 @@ class AppTest(unittest.TestCase):
         drain_events()
         self.assertIn("No results yet", app.result_summary.get_text())
         self.assertEqual(app.results_grid.get_children(), [])
+
+    def test_obsolete_preflight_reason_is_not_a_known_ui_status(self):
+        store = FakeStore({"A": TOKENS["A"]})
+        device = make_device(
+            "unnamed",
+            result="failed",
+            reason="preflight_failed",
+            address="192.168.1.77",
+        )
+        dispatch = FakeDispatch(report=make_report("failed", [device]))
+        app, _ = self.make_app(store, dispatch)
+        self.show(app)
+        app.device_checks["unnamed"].set_active(True)
+        drain_events()
+        app.apply_button.clicked()
+        drain_events()
+        app.confirm_dialog.response(Gtk.ResponseType.OK)
+        pump_until(self, lambda: not app.running, "obsolete reason render")
+        cell = app.results_grid.get_child_at(4, 1).get_text()
+        self.assertEqual(cell, "Failed — unknown reason")
+        self.assertNotIn("preflight", "\n".join(self.window_texts(app)).lower())
 
     def test_dispatch_exception_and_invalid_report_leak_no_private_details(self):
         store = FakeStore({"A": TOKENS["A"]})
@@ -1118,7 +1148,6 @@ class AppTest(unittest.TestCase):
             ("192.168.1.31", "hexatron"),
             ("192.168.1.42", "windows"),
             ("192.168.1.17", "mac-mini"),
-            ("192.168.1.60", "unnamed"),
             ("192.168.1.77", "unnamed"),
         ):
             home = base / "hosts" / slug
@@ -1173,7 +1202,7 @@ class AppTest(unittest.TestCase):
             return pi["opencode-go"]["key"], gentle["opencode-go"]["key"], hermes
 
         remote_homes = [Path(homes[a]) for a in (
-            "192.168.1.31", "192.168.1.42", "192.168.1.17", "192.168.1.60"
+            "192.168.1.31", "192.168.1.42", "192.168.1.17", "192.168.1.77"
         )]
         for home in remote_homes + [local_home]:
             make_profiles(home, "old-key")
@@ -1200,25 +1229,29 @@ class AppTest(unittest.TestCase):
             drain_events()
             app.apply_button.clicked()
             drain_events()
+            dialog_text = "\n".join(collect_label_texts(app.confirm_dialog))
+            self.assertIn("Unnamed machine — 192.168.1.77", dialog_text)
+            self.assertNotIn("192.168.1.60", dialog_text)
             app.confirm_dialog.response(Gtk.ResponseType.OK)
             pump_until(self, lambda: not app.running, "real fleet full dispatch")
             self.assertIn("Complete", app.result_summary.get_text())
             for row in range(1, 6):
-                self.assertEqual(
-                    app.results_grid.get_child_at(4, row).get_text(), "Updated"
-                )
+                for column in range(1, 5):
+                    self.assertEqual(
+                        app.results_grid.get_child_at(column, row).get_text(),
+                        "Updated",
+                    )
             entries = [
                 json.loads(line)
                 for line in log_path.read_text(encoding="utf-8").splitlines()
             ]
             self.assertEqual(
-                [(e["destination"], e["kind"]) for e in entries],
+                [(e["destination"], e["kind"], e["host_key_alias"]) for e in entries],
                 [
-                    ("192.168.1.31", "dispatch"),
-                    ("192.168.1.42", "dispatch"),
-                    ("192.168.1.17", "dispatch"),
-                    ("192.168.1.60", "preflight"),
-                    ("192.168.1.60", "dispatch"),
+                    ("192.168.1.31", "dispatch", None),
+                    ("192.168.1.42", "dispatch", None),
+                    ("192.168.1.17", "dispatch", None),
+                    ("192.168.1.77", "dispatch", None),
                 ],
             )
             self.assertFalse(any(e["token_in_argv"] or e["token_in_env"] for e in entries))
@@ -1256,11 +1289,12 @@ class AppTest(unittest.TestCase):
                 json.loads(line)
                 for line in log_path.read_text(encoding="utf-8").splitlines()
             ]
-            self.assertEqual(len(entries), 6)
+            self.assertEqual(len(entries), 5)
             self.assertEqual(entries[-1]["destination"], "192.168.1.42")
             log_text = log_path.read_text(encoding="utf-8")
             self.assertNotIn(TOKENS["A"], log_text)
             self.assertNotIn(TOKENS["B"], log_text)
+            self.assertNotIn("192.168.1.60", log_text)
 
 
 if __name__ == "__main__":

@@ -144,7 +144,6 @@ class FleetTest(unittest.TestCase):
             ("192.168.1.42", "windows"),
             ("192.168.1.17", "mac-mini"),
             ("192.168.1.149", "legion-remote"),
-            ("192.168.1.60", "unnamed"),
             ("192.168.1.77", "unnamed"),
         ):
             home = self.base / "hosts" / slug
@@ -378,7 +377,7 @@ class FleetTest(unittest.TestCase):
                 {
                     "id": "unnamed",
                     "label": "Unnamed machine",
-                    "addresses": ["192.168.1.60", "192.168.1.77"],
+                    "addresses": ["192.168.1.77"],
                     "platform": "posix",
                     "local_controller": False,
                     "identity_source": "assumption",
@@ -404,7 +403,6 @@ class FleetTest(unittest.TestCase):
                 [
                     "192.168.1.77",
                     "unnamed",
-                    "192.168.1.60",
                     "unnamed",
                     "windows",
                     "192.168.1.42",
@@ -418,6 +416,8 @@ class FleetTest(unittest.TestCase):
 
     def test_selection_rejects_unknown_hosts_empty_and_duplicate_override_conflicts(self):
         fleet = self.load_fleet()
+        self.make_profiles(self.hosts["192.168.1.31"])
+        hex_before = self.tree_snapshot(self.hosts["192.168.1.31"])
         before = self.tree_snapshot(self.process_home)
         invalid_selections = [
             [],
@@ -427,6 +427,9 @@ class FleetTest(unittest.TestCase):
             [{"id": "hexatron"}],
             "evil.example",
             b"hexatron",
+            "192.168.1.60",
+            ["192.168.1.60"],
+            ["hexatron", "192.168.1.60"],
         ]
         for selection in invalid_selections:
             with self.subTest(selection=selection):
@@ -442,8 +445,10 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual((out, err), ("", ""))
                 self.assertNotIn("10.0.0.9", json.dumps(report))
                 self.assertNotIn("ProxyCommand", json.dumps(report))
+                self.assertNotIn("192.168.1.60", json.dumps(report))
         self.assertEqual(self.ssh_calls(), [])
         self.assertEqual(self.tree_snapshot(self.process_home), before)
+        self.assertEqual(self.tree_snapshot(self.hosts["192.168.1.31"]), hex_before)
 
         invalid_usernames = [
             {"10.0.0.9": "alice"},
@@ -453,6 +458,7 @@ class FleetTest(unittest.TestCase):
             {"hexatron": ""},
             {"hexatron": "a" * 65},
             {"hexatron": "alice", "192.168.1.31": "bob"},
+            {"192.168.1.60": "alice"},
             {"unnamed": "alice", "192.168.1.60": "bob"},
         ]
         for usernames in invalid_usernames:
@@ -467,6 +473,7 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual(report["result"], "invalid_input")
                 self.assertEqual(report["devices"], [])
         self.assertEqual(self.ssh_calls(), [])
+        self.assertEqual(self.tree_snapshot(self.hosts["192.168.1.31"]), hex_before)
 
     def test_invalid_tokens_are_rejected_before_any_side_effect(self):
         fleet = self.load_fleet()
@@ -519,7 +526,7 @@ class FleetTest(unittest.TestCase):
             "192.168.1.31",
             "192.168.1.42",
             "192.168.1.17",
-            "192.168.1.60",
+            "192.168.1.77",
         ):
             self.make_profiles(self.hosts[address])
         untouched_before = self.tree_snapshot(self.hosts["192.168.1.149"])
@@ -555,7 +562,7 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual(
                     client, {"status": "updated", "reason": "updated"}
                 )
-        self.assertEqual(report["devices"][4]["address"], "192.168.1.60")
+        self.assertEqual(report["devices"][4]["address"], "192.168.1.77")
         self.assertEqual(
             self.read_pi_key(self.local_home)["opencode-go"],
             {"type": "api_key", "key": token},
@@ -573,7 +580,7 @@ class FleetTest(unittest.TestCase):
             "192.168.1.31",
             "192.168.1.42",
             "192.168.1.17",
-            "192.168.1.60",
+            "192.168.1.77",
         ):
             home = self.hosts[address]
             self.assertEqual(
@@ -603,7 +610,7 @@ class FleetTest(unittest.TestCase):
         calls = self.ssh_calls()
         self.assertEqual(
             [call["kind"] for call in calls],
-            ["dispatch", "dispatch", "dispatch", "preflight", "dispatch"],
+            ["dispatch", "dispatch", "dispatch", "dispatch"],
         )
         self.assertEqual(
             [call["destination"] for call in calls],
@@ -611,8 +618,7 @@ class FleetTest(unittest.TestCase):
                 "192.168.1.31",
                 "192.168.1.42",
                 "192.168.1.17",
-                "192.168.1.60",
-                "192.168.1.60",
+                "192.168.1.77",
             ],
         )
         self.assertEqual(calls[0]["user"], "alice")
@@ -633,16 +639,15 @@ class FleetTest(unittest.TestCase):
                 "NumberOfPasswordPrompts=0",
             ):
                 self.assertIn(option, call["options"])
+            self.assertIsNone(call["host_key_alias"])
+            self.assertFalse(any("HostKeyAlias" in arg for arg in call["args"]))
             self.assertFalse(call["token_in_argv"])
             self.assertFalse(call["token_in_env"])
-            if call["kind"] == "preflight":
-                self.assertEqual(call["stdin"], b"")
-            else:
-                self.assertEqual(call["stdin"].count(token.encode()), 1)
-                first_line, sep, source = call["stdin"].partition(b"\n")
-                self.assertEqual(sep, b"\n")
-                self.assertEqual(first_line, token.encode("ascii"))
-                self.assertEqual(source, RECEIVER.read_bytes())
+            self.assertEqual(call["stdin"].count(token.encode()), 1)
+            first_line, sep, source = call["stdin"].partition(b"\n")
+            self.assertEqual(sep, b"\n")
+            self.assertEqual(first_line, token.encode("ascii"))
+            self.assertEqual(source, RECEIVER.read_bytes())
         posix = [calls[0]["remote_command"], calls[2]["remote_command"]]
         for command in posix:
             self.assertTrue(command.startswith("python3 -B -I -c '"))
@@ -653,6 +658,10 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(
             calls[0]["remote_command"], calls[2]["remote_command"]
         )
+        self.assertEqual(
+            calls[3]["remote_command"], calls[2]["remote_command"]
+        )
+        self.assertEqual(calls[3]["options"], calls[2]["options"])
 
     def test_subset_toggle_and_duplicate_selection_dispatch_once(self):
         fleet = self.load_fleet()
@@ -791,43 +800,33 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(calls[0]["destination"], "192.168.1.149")
         self.assertEqual(calls[0]["kind"], "dispatch")
 
-    # -- dual-address safety, hostile replies, partial outcomes --------
+    # -- single-address unnamed safety, hostile replies, partial outcomes --
 
-    def test_dual_address_fallback_uses_77_only_with_same_verified_host_identity(self):
+    def test_unnamed_dispatch_targets_77_directly_with_no_alias_or_preflight(self):
         fleet = self.load_fleet()
         token = "sk-fabricated-unnamed"
-        home = self.make_profiles(self.hosts["192.168.1.60"])
-        self.set_action(
-            "192.168.1.60",
-            "preflight",
-            {
-                "mode": "reply",
-                "exit": 0,
-                "stdout": "opencode-go-switcher:preflight:v1 extra\n",
-                "stderr": "preflight-noise",
-            },
-        )
+        home = self.make_profiles(self.hosts["192.168.1.77"])
 
         report, out, err = self.call_dispatch(
             fleet,
             token,
-            selection=["192.168.1.60", "192.168.1.77", "unnamed"],
-            usernames={"192.168.1.60": "carol"},
+            selection=["192.168.1.77", "unnamed", "unnamed"],
+            usernames={"unnamed": "carol"},
             local_addresses=(),
         )
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
         self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["exit_code"], 0)
         self.assertEqual(len(report["devices"]), 1)
         device = report["devices"][0]
         self.assertEqual(device["id"], "unnamed")
         self.assertEqual(device["address"], "192.168.1.77")
+        self.assertEqual(device["transport"], "ssh")
         self.assertEqual(device["result"], "updated")
         for client in device["clients"].values():
             self.assertEqual(client, {"status": "updated", "reason": "updated"})
-        self.assertEqual(
-            self.read_pi_key(home)["opencode-go"]["key"], token
-        )
+        self.assertEqual(self.read_pi_key(home)["opencode-go"]["key"], token)
         self.assertEqual(
             self.read_gentle_key(home)["opencode-go"]["key"], token
         )
@@ -836,73 +835,42 @@ class FleetTest(unittest.TestCase):
         )
 
         calls = self.ssh_calls()
-        self.assertEqual(
-            [(c["destination"], c["kind"], c["host_key_alias"]) for c in calls],
-            [
-                ("192.168.1.60", "preflight", None),
-                ("192.168.1.77", "preflight", "192.168.1.60"),
-                ("192.168.1.77", "dispatch", "192.168.1.60"),
-            ],
-        )
-        for call in calls:
-            self.assertEqual(call["user"], "carol")
-            self.assertFalse(call["token_in_argv"])
-            self.assertFalse(call["token_in_env"])
-        self.assertEqual(calls[0]["stdin"], b"")
-        self.assertEqual(calls[1]["stdin"], b"")
-        self.assertEqual(calls[2]["stdin"].count(token.encode()), 1)
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call["destination"], "192.168.1.77")
+        self.assertEqual(call["kind"], "dispatch")
+        self.assertEqual(call["user"], "carol")
+        self.assertIsNone(call["host_key_alias"])
+        self.assertFalse(any("HostKeyAlias" in arg for arg in call["args"]))
+        self.assertIn("-T", call["options"])
+        for option in (
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ClearAllForwardings=yes",
+            "ConnectTimeout=10",
+            "ServerAliveInterval=10",
+            "ServerAliveCountMax=2",
+            "NumberOfPasswordPrompts=0",
+        ):
+            self.assertIn(option, call["options"])
+        self.assertFalse(call["token_in_argv"])
+        self.assertFalse(call["token_in_env"])
+        self.assertEqual(call["stdin"].count(token.encode()), 1)
+        first_line, sep, source = call["stdin"].partition(b"\n")
+        self.assertEqual(sep, b"\n")
+        self.assertEqual(first_line, token.encode("ascii"))
+        self.assertEqual(source, RECEIVER.read_bytes())
+        self.assertNotIn("192.168.1.60", call["args"])
 
-    def test_dual_address_preflight_failure_sends_no_key(self):
+    def test_unnamed_failure_is_single_attempt_without_alias_or_retry(self):
         fleet = self.load_fleet()
         token = "sk-fabricated-unnamed"
-        home = self.make_profiles(self.hosts["192.168.1.60"])
+        home = self.make_profiles(self.hosts["192.168.1.77"])
         before = self.tree_snapshot(home)
-        self.set_action(
-            "192.168.1.60",
-            "preflight",
-            {"mode": "reply", "exit": 255, "stderr": "{token}"},
-        )
         self.set_action(
             "192.168.1.77",
-            "preflight",
-            {"mode": "reply", "exit": 255, "stderr": "{token}"},
-        )
-
-        report, out, err = self.call_dispatch(
-            fleet, token, selection=["unnamed"], local_addresses=()
-        )
-        self.assert_report_shape(report)
-        self.assertEqual((out, err), ("", ""))
-        self.assertEqual(report["result"], "failed")
-        self.assertEqual(report["exit_code"], 1)
-        device = report["devices"][0]
-        self.assertEqual(device["result"], "failed")
-        self.assertEqual(device["reason"], "preflight_failed")
-        self.assertIsNone(device["address"])
-        for client in device["clients"].values():
-            self.assertEqual(
-                client, {"status": "skipped", "reason": "not_attempted"}
-            )
-        self.assertNotIn(token, json.dumps(report))
-        self.assertEqual(self.tree_snapshot(home), before)
-        calls = self.ssh_calls()
-        self.assertEqual(
-            [(c["destination"], c["kind"], c["host_key_alias"]) for c in calls],
-            [
-                ("192.168.1.60", "preflight", None),
-                ("192.168.1.77", "preflight", "192.168.1.60"),
-            ],
-        )
-        for call in calls:
-            self.assertEqual(call["stdin"], b"")
-
-    def test_dual_address_key_failure_does_not_retransmit_other_address(self):
-        fleet = self.load_fleet()
-        token = "sk-fabricated-unnamed"
-        home = self.make_profiles(self.hosts["192.168.1.60"])
-        before = self.tree_snapshot(home)
-        self.set_action(
-            "192.168.1.60",
             "dispatch",
             {
                 "mode": "reply",
@@ -918,8 +886,10 @@ class FleetTest(unittest.TestCase):
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
         self.assertEqual(report["result"], "failed")
+        self.assertEqual(report["exit_code"], 1)
         device = report["devices"][0]
-        self.assertEqual(device["address"], "192.168.1.60")
+        self.assertEqual(device["id"], "unnamed")
+        self.assertEqual(device["address"], "192.168.1.77")
         self.assertEqual(device["result"], "failed")
         self.assertEqual(device["reason"], "ssh_failed")
         self.assertEqual(
@@ -935,21 +905,20 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(self.tree_snapshot(home), before)
         calls = self.ssh_calls()
         self.assertEqual(
-            [(c["destination"], c["kind"]) for c in calls],
-            [
-                ("192.168.1.60", "preflight"),
-                ("192.168.1.60", "dispatch"),
-            ],
+            [(c["destination"], c["kind"], c["host_key_alias"]) for c in calls],
+            [("192.168.1.77", "dispatch", None)],
         )
-        self.assertNotIn("192.168.1.77", [c["destination"] for c in calls])
+        self.assertFalse(any("HostKeyAlias" in arg for arg in calls[0]["args"]))
+        self.assertEqual(calls[0]["stdin"].count(token.encode()), 1)
+        self.assertNotIn("192.168.1.60", calls[0]["args"])
 
-    def test_timeout_is_explicit_and_does_not_retransmit_other_address(self):
+    def test_unnamed_timeout_is_single_attempt_without_alias_or_retry(self):
         fleet = self.load_fleet()
         token = "sk-fabricated-unnamed-timeout"
-        home = self.make_profiles(self.hosts["192.168.1.60"])
+        home = self.make_profiles(self.hosts["192.168.1.77"])
         before = self.tree_snapshot(home)
         self.set_action(
-            "192.168.1.60",
+            "192.168.1.77",
             "dispatch",
             {"mode": "sleep", "seconds": 0.5, "exit": 0, "stdout": ""},
         )
@@ -964,7 +933,8 @@ class FleetTest(unittest.TestCase):
         self.assertEqual((out, err), ("", ""))
         self.assertEqual(report["result"], "failed")
         device = report["devices"][0]
-        self.assertEqual(device["address"], "192.168.1.60")
+        self.assertEqual(device["id"], "unnamed")
+        self.assertEqual(device["address"], "192.168.1.77")
         self.assertEqual(device["reason"], "timeout")
         for client in device["clients"].values():
             self.assertEqual(
@@ -974,12 +944,12 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(self.tree_snapshot(home), before)
         calls = self.ssh_calls()
         self.assertEqual(
-            [(c["destination"], c["kind"]) for c in calls],
-            [
-                ("192.168.1.60", "preflight"),
-                ("192.168.1.60", "dispatch"),
-            ],
+            [(c["destination"], c["kind"], c["host_key_alias"]) for c in calls],
+            [("192.168.1.77", "dispatch", None)],
         )
+        self.assertFalse(any("HostKeyAlias" in arg for arg in calls[0]["args"]))
+        self.assertEqual(calls[0]["stdin"].count(token.encode()), 1)
+        self.assertNotIn("192.168.1.60", calls[0]["args"])
 
     def test_hostile_remote_reply_is_rejected_without_leaking(self):
         fleet = self.load_fleet()

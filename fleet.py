@@ -85,7 +85,7 @@ _DEVICES = (
     {
         "id": "unnamed",
         "label": "Unnamed machine",
-        "addresses": ("192.168.1.60", "192.168.1.77"),
+        "addresses": ("192.168.1.77",),
         "platform": "posix",
         "local_controller": False,
         "identity_source": "assumption",
@@ -121,11 +121,6 @@ SSH_OPTIONS = (
     "-o",
     "NumberOfPasswordPrompts=0",
 )
-_PREFLIGHT_MARKER = "opencode-go-switcher:preflight:v1"
-_PREFLIGHT_COMMANDS = {
-    "posix": "python3 -B -I -c 'print(\"" + _PREFLIGHT_MARKER + "\")'",
-    "windows": 'py -3 -B -I -c "print(\'' + _PREFLIGHT_MARKER + '\')"',
-}
 _BOOTSTRAP_POSIX = (
     'import sys,io;d=sys.stdin.buffer.read();t,_,s=d.partition(b"\\n");'
     'sys.stdin=type("_S",(),{"buffer":io.BytesIO(t+b"\\n")});'
@@ -448,32 +443,6 @@ def _dispatch_remote(device, address, username, extra_options, token, source):
     return _device_from_report(device, address, "ssh", parsed)
 
 
-def _probe_address(device, address, username, extra_options):
-    argv = _ssh_argv(
-        address,
-        username,
-        extra_options,
-        _PREFLIGHT_COMMANDS[device["platform"]],
-    )
-    proc, failure = _run_ssh(argv, b"")
-    if failure is not None or proc.returncode != 0:
-        return False
-    marker = _PREFLIGHT_MARKER.encode("ascii")
-    return proc.stdout in (marker + b"\n", marker + b"\r\n")
-
-
-def _dispatch_dual(device, username, token, source):
-    primary = device["addresses"][0]
-    for address in device["addresses"]:
-        extra = () if address == primary else ("-o", "HostKeyAlias=" + primary)
-        if not _probe_address(device, address, username, extra):
-            continue
-        return _dispatch_remote(
-            device, address, username, extra, token, source
-        )
-    return _device_failure(device, None, "ssh", "preflight_failed")
-
-
 def _dispatch_local(device, token, local_home):
     address = device["addresses"][0]
     try:
@@ -530,8 +499,6 @@ def dispatch(
         username = overrides.get(device_id)
         if device["local_controller"] and "192.168.1.149" in local_set:
             result = _dispatch_local(device, token, local_home)
-        elif len(device["addresses"]) > 1:
-            result = _dispatch_dual(device, username, token, source)
         else:
             result = _dispatch_remote(
                 device,

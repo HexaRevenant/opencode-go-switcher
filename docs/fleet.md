@@ -37,15 +37,16 @@ identities; every entry exposes `"identity_source": "assumption"`.
 | `windows` | Windows | `192.168.1.42` | `windows` | device |
 | `mac-mini` | Mac mini | `192.168.1.17` | `posix` | device |
 | `legion` | Legion | `192.168.1.149` | `posix` | local controller |
-| `unnamed` | Unnamed machine | `192.168.1.60`, `192.168.1.77` | `posix` | one device, two addresses |
+| `unnamed` | Unnamed machine | `192.168.1.77` | `posix` | device |
 
 `list_devices()` returns fresh copies. `normalize_selection(selection=None)`
-accepts a logical id or fixed address (single or iterable), normalizes aliases
-such as both `.60` and `.77` to one logical `unnamed` device, deduplicates, and
-returns ids in fixed fleet order. Unknown hosts, empty selections, and
-non-string entries raise `fleet.InvalidInput` with a fixed reason; `dispatch`
-returns `result: "invalid_input"` instead of raising. Username overrides may
-use logical ids or fixed addresses, must match `[A-Za-z_][A-Za-z0-9._-]{0,63}`,
+accepts a logical id or fixed address (single or iterable), deduplicates, and
+returns ids in fixed fleet order. The corrected `unnamed` entry has only
+`.77`; the obsolete `.60` address is not part of the inventory and is rejected
+like any unknown host. Unknown hosts, empty selections, and non-string entries
+raise `fleet.InvalidInput` with a fixed reason; `dispatch` returns
+`result: "invalid_input"` instead of raising. Username overrides may use
+logical ids or fixed addresses, must match `[A-Za-z_][A-Za-z0-9._-]{0,63}`,
 and conflicting duplicates for one logical device are rejected.
 
 ## Report contract
@@ -69,8 +70,8 @@ and conflicting duplicates for one logical device are rejected.
 
 Per-device `result` is `updated`, `partial`, `failed`, or `no_profiles`;
 `reason` is a fixed code: `updated`, `client_skipped`, `client_failed`,
-`no_profiles`, `ssh_failed`, `timeout`, `invalid_response`, `preflight_failed`,
-or `local_failed`. Transport/local failures report all three clients as
+`no_profiles`, `ssh_failed`, `timeout`, `invalid_response`, or `local_failed`.
+Transport/local failures report all three clients as
 `{"status":"skipped","reason":"not_attempted"}`. A device is `updated` only
 when all three clients are `status: "updated"` (including Gentle Shell
 `shared_with_pi`); a receiver report with a missing or failed client is
@@ -94,13 +95,12 @@ does not stop the others and all per-device results are returned.
   `ServerAliveCountMax=2`, `NumberOfPasswordPrompts=0`, and a 45 s subprocess
   timeout. Unknown hosts never reach SSH; usernames are passed only as a
   validated `-l` argument, otherwise OpenSSH config/default applies.
-- **Dual-address `unnamed` device.** Before sending any key to `.60`/`.77`, a
-  tokenless preflight (empty stdin) checks `.60`, then `.77` if `.60` fails.
-  The `.77` attempt adds `-o HostKeyAlias=192.168.1.60`, so OpenSSH verifies
-  `.77` against the trusted `.60` host key and rejects a different identity.
-  Once a preflight succeeds, the key is sent once to that address; any SSH
-  error, timeout, or invalid reply is returned as failure without retrying the
-  other address.
+- **Direct `unnamed` dispatch.** The `unnamed` device has the single fixed
+  address `.77` and uses the same strict direct SSH pipeline as the other
+  fixed machines. OpenSSH verifies `.77` against its own trusted host key;
+  there is no preflight, host-key alias, fallback address, or retry. The
+  obsolete `.60` address is never accepted or contacted. Any SSH error,
+  timeout, or invalid reply is returned as failure after that single attempt.
 - **Sanitized replies.** Remote stderr is discarded; stdout must be one
   strict JSON receiver report within 64 KiB and is copied only through fixed
   fields, statuses, and allowlisted reason codes. Malformed or hostile output
@@ -117,14 +117,14 @@ does not stop the others and all per-device results are returned.
 
 - **OpenSSH and trust.** The controller needs `ssh` on `PATH`, key-based
   noninteractive auth, and each selected address already trusted in
-  `known_hosts`; strict checking never auto-accepts keys. For the `.77`
-  fallback, trust the `.60` host key (same verified physical machine) so
-  `HostKeyAlias=192.168.1.60` succeeds only when identities match. Establish
-  host keys out of band; this app never scans or edits `known_hosts`.
+  `known_hosts`; strict checking never auto-accepts keys. The `unnamed`
+  device is trusted at its own `.77` host key; no `.60` entry or alias is
+  used. Establish host keys out of band; this app never scans or edits
+  `known_hosts`.
 - **SSH usernames.** Leave `usernames` empty to let `~/.ssh/config` or the
   local SSH default choose the login user per address, or pass validated
-  overrides keyed by logical id or fixed address (one override applies to both
-  `.60` and `.77`).
+  overrides keyed by logical id or fixed address (one override applies per
+  logical device).
 - **Remote Python and profiles.** No app install is needed beyond Python 3 on
   each target: `python3` must be on the SSH user's `PATH` on Hexatron, Mac
   mini, Legion, and the unnamed machine. On Windows, the fixed `py -3`

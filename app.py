@@ -79,7 +79,6 @@ REASON_TEXT = {
     "ssh_failed": "SSH failed",
     "timeout": "SSH timed out",
     "invalid_response": "invalid remote reply",
-    "preflight_failed": "preflight failed",
     "local_failed": "local update failed",
 }
 RESULT_SUMMARIES = {
