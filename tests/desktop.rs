@@ -380,7 +380,13 @@ impl TokenStore for FakeStore {
         Ok(slot)
     }
 
-    fn update_account_token(&mut self, slot: &str, token: &str) -> Result<(), KeyringError> {
+    fn update_account_token(
+        &mut self,
+        slot: &str,
+        _expected_name: &str,
+        _expected_token: Option<&str>,
+        token: &str,
+    ) -> Result<(), KeyringError> {
         let mut state = self.state.lock().unwrap();
         state
             .update_attempts
@@ -977,6 +983,12 @@ impl FakeBackend {
             .entries
             .get(&(schema.to_string(), slot.to_string()))
             .map(|entry| entry.label.clone())
+    }
+
+    fn secret(&self, slot: &str) -> Option<String> {
+        let key = (SECRET_SCHEMA_NAME.to_string(), slot.to_string());
+        let entries = &self.state.lock().unwrap().entries;
+        entries.get(&key).map(|e| e.secret.clone())
     }
 }
 
@@ -2638,7 +2650,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
     assert_eq!(names["B"], ("Slot B", TOKENS[1].1));
 
     store
-        .update_account_token(&work_slot, "sk-fake-work-2")
+        .update_account_token(&work_slot, "Trabajo", None, "sk-fake-work-2")
         .unwrap();
     let calls = backend.store_calls();
     assert_eq!(calls.len(), store_writes_before + 1);
@@ -2722,7 +2734,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
         );
         assert_eq!(
             store
-                .update_account_token(&work_slot, bad_token)
+                .update_account_token(&work_slot, "Trabajo", None, bad_token)
                 .unwrap_err(),
             KeyringError::Failed
         );
@@ -2739,7 +2751,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
     );
     assert_eq!(
         store
-            .update_account_token(&work_slot, "sk-fake-blocked")
+            .update_account_token(&work_slot, "Trabajo", None, "sk-fake-blocked")
             .unwrap_err(),
         KeyringError::Locked
     );
@@ -3338,5 +3350,77 @@ fn confirmation_rejects_account_rename_token_update_and_keyring_failure_without_
             Some("sk-fake-updated-during-confirm".to_string())
         );
         assert!(!window_text(&app).contains("sk-fake-updated-during-confirm"));
+
+        store.set_load_failure(Some(KeyringError::Failed));
+        app.apply_button.clicked();
+        let stale = app.confirm_dialog().expect("stale read confirmation");
+        stale.response(gtk::ResponseType::Ok);
+        drain_events();
+        assert_eq!(dispatch.call_count(), 1);
+        let feedback = app.feedback_label.text().to_lowercase();
+        assert!(feedback.contains("cancelled"));
+        assert!(app.keyring_message.text().to_lowercase().contains("failed"));
     });
+}
+
+#[test]
+fn external_account_swap_blocks_stale_update_and_confirmation() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        backend.insert_entry(SECRET_SCHEMA_NAME, "A", "Work", TOKENS[0].1);
+        backend.insert_entry(SECRET_SCHEMA_NAME, "B", "Backup", TOKENS[1].1);
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        app.apply_button.clicked();
+        let dialog = app.confirm_dialog().expect("confirmation for Work");
+        let mut external = SecretServiceStore::with_backend(backend.clone());
+        external.rename_account("A", "Personal").unwrap();
+        external.rename_account("B", "Work").unwrap();
+        let stale = external.update_account_token("B", "Work", Some(TOKENS[0].1), "sk-x");
+        assert!(stale.is_err());
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "stale confirmation outcome");
+        assert_eq!(dispatch.call_count(), 0);
+        let feedback = app.feedback_label.text().to_lowercase();
+        assert!(feedback.contains("cancelled"));
+        app.token_entry.set_text("sk-fake-overwrite");
+        app.update_button.clicked();
+        drain_events();
+        assert_eq!(backend.secret("A").as_deref(), Some(TOKENS[0].1));
+        assert_eq!(backend.secret("B").as_deref(), Some(TOKENS[1].1));
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert!(!app.feedback_label.text().contains("Token updated"));
+        assert_eq!(app.selected_account_name().as_deref(), Some("Work"));
+        assert_eq!(dispatch.call_count(), 0);
+    });
+}
+
+#[test]
+fn legacy_label_aliases_and_ambiguous_names_are_rejected() {
+    let backend = FakeBackend::new();
+    backend.insert_entry(SECRET_SCHEMA_NAME, "A", "", TOKENS[0].1);
+    backend.insert_entry(SECRET_SCHEMA_NAME, "B", "", TOKENS[1].1);
+    let mut store = SecretServiceStore::with_backend(backend.clone());
+    store.rename_account("A", "Work").unwrap();
+    store.rename_account("B", "Slot A").unwrap();
+    let legacy = "OpenCode Go token slot A";
+    assert!(store.rename_account("A", legacy).is_err());
+    let label = backend.label_of(SECRET_SCHEMA_NAME, "A");
+    assert_eq!(label.as_deref(), Some("Work"));
+    assert_eq!(backend.secret("A").as_deref(), Some(TOKENS[0].1));
+    assert_eq!(backend.secret("B").as_deref(), Some(TOKENS[1].1));
+    backend.insert_entry(SECRET_SCHEMA_NAME, "A", legacy, TOKENS[0].1);
+    backend.insert_entry(SECRET_SCHEMA_NAME, "B", "Slot A", TOKENS[1].1);
+    assert_eq!(store.load_accounts().err(), Some(KeyringError::Failed));
+    let mut empty = SecretServiceStore::with_backend(FakeBackend::new());
+    let accounts = empty.load_accounts().unwrap();
+    let names: Vec<_> = accounts.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["Slot A", "Slot B"]);
+    assert!(accounts.iter().all(|account| account.token.is_none()));
 }

@@ -1373,11 +1373,12 @@ fn on_update_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     widgets.token_entry.set_text("");
     let selected = {
         let state = shared.borrow();
-        state
-            .selected_account()
-            .map(|account| (account.slot.clone(), account.name.clone(), account.stored))
+        state.selected_account().map(|a| {
+            let token = a.token.as_ref().map(|t| t.clone());
+            (a.slot.clone(), a.name.clone(), a.stored, token)
+        })
     };
-    let Some((slot, name, stored)) = selected else {
+    let Some((slot, name, stored, cached_token)) = selected else {
         widgets
             .feedback_label
             .set_text("Select a saved account first.");
@@ -1397,7 +1398,9 @@ fn on_update_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     }
     let result = {
         let mut state = shared.borrow_mut();
-        state.store.update_account_token(&slot, token.as_str())
+        let expected = cached_token.as_ref().map(|value| value.as_str());
+        let store = &mut state.store;
+        store.update_account_token(&slot, &name, expected, token.as_str())
     };
     match result {
         Err(error) => {
@@ -1730,11 +1733,36 @@ fn on_confirm_response(
     };
     let current_ids = selected_ids(widgets);
     let current_usernames = selected_usernames(widgets, &context.selected_ids);
-    if response != gtk::ResponseType::Ok
-        || !unchanged
-        || current_ids != context.selected_ids
-        || current_usernames != context.usernames
+    let mut fresh_matches = false;
+    if response == gtk::ResponseType::Ok
+        && unchanged
+        && current_ids == context.selected_ids
+        && current_usernames == context.usernames
+        && receiver::valid_token(token.as_str())
     {
+        let mut state = shared.borrow_mut();
+        match state.store.load_accounts() {
+            Ok(accounts) => {
+                let mut matches = accounts
+                    .iter()
+                    .filter(|account| account.slot == context.slot);
+                let first = matches.next();
+                fresh_matches = first.is_some_and(|account| {
+                    matches.next().is_none()
+                        && account.name == context.name
+                        && account.token.as_ref().map(|value| value.as_str())
+                            == Some(token.as_str())
+                });
+            }
+            Err(error) => {
+                state.keyring_failed = true;
+                state.keyring_error = Some(error);
+                state.revision = state.revision.wrapping_add(1);
+                apply_keyring_visibility(widgets, Some(error));
+            }
+        }
+    }
+    if !fresh_matches {
         drop(token);
         widgets
             .feedback_label

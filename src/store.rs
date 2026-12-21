@@ -108,6 +108,14 @@ fn name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
+fn ensure_unique_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), KeyringError> {
+    let mut seen = BTreeMap::new();
+    names
+        .into_iter()
+        .find(|name| seen.insert(name_key(name), ()).is_some())
+        .map_or(Ok(()), |_| Err(KeyringError::Failed))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Slot {
     A,
@@ -209,8 +217,14 @@ pub trait TokenStore {
         Err(KeyringError::Failed)
     }
 
-    fn update_account_token(&mut self, slot: &str, token: &str) -> Result<(), KeyringError> {
-        let _ = (slot, token);
+    fn update_account_token(
+        &mut self,
+        slot: &str,
+        expected_name: &str,
+        expected_token: Option<&str>,
+        token: &str,
+    ) -> Result<(), KeyringError> {
+        let _ = (slot, expected_name, expected_token, token);
         Err(KeyringError::Failed)
     }
 
@@ -334,6 +348,7 @@ impl<B: KeyringBackend> SecretServiceStore<B> {
                 token: Zeroizing::new(text.to_owned()),
             });
         }
+        ensure_unique_names(raw.iter().map(|account| account.name.as_str()))?;
         raw.sort_by(|left, right| {
             Self::sorted_slot(&left.slot).cmp(&Self::sorted_slot(&right.slot))
         });
@@ -431,6 +446,7 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
                 });
             }
         }
+        ensure_unique_names(accounts.iter().map(|account| account.name.as_str()))?;
         accounts.sort_by(|left, right| {
             Self::sorted_slot(&left.slot).cmp(&Self::sorted_slot(&right.slot))
         });
@@ -454,7 +470,13 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
         Ok(slot)
     }
 
-    fn update_account_token(&mut self, slot: &str, token: &str) -> Result<(), KeyringError> {
+    fn update_account_token(
+        &mut self,
+        slot: &str,
+        expected_name: &str,
+        expected_token: Option<&str>,
+        token: &str,
+    ) -> Result<(), KeyringError> {
         if !valid_token(token) {
             return Err(KeyringError::Failed);
         }
@@ -462,6 +484,11 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
         let Some(target) = raw.iter().find(|account| account.slot == slot) else {
             return Err(KeyringError::Failed);
         };
+        if target.name != expected_name
+            || expected_token.is_some_and(|expected| target.token.as_str() != expected)
+        {
+            return Err(KeyringError::Failed);
+        }
         if Self::taken_names(&raw, Some(slot)).contains(&name_key(&target.name)) {
             return Err(KeyringError::Failed);
         }
@@ -473,11 +500,15 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
 
     fn rename_account(&mut self, slot: &str, name: &str) -> Result<(), KeyringError> {
         let normalized = normalize_account_name(name).map_err(|_| KeyringError::Failed)?;
+        let effective_name = display_name_for(slot, &normalized);
+        if effective_name != normalized {
+            return Err(KeyringError::Failed);
+        }
         let raw = self.raw_accounts()?;
         if !raw.iter().any(|account| account.slot == slot) {
             return Err(KeyringError::Failed);
         }
-        if Self::taken_names(&raw, Some(slot)).contains(&name_key(&normalized)) {
+        if Self::taken_names(&raw, Some(slot)).contains(&name_key(&effective_name)) {
             return Err(KeyringError::Failed);
         }
         let attributes = account_attributes(slot);
