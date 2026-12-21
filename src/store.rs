@@ -222,22 +222,25 @@ impl<B: KeyringBackend> SecretServiceStore<B> {
     }
 
     fn assign_display_names(raw: &mut [RawAccount]) -> Result<(), KeyringError> {
+        // `raw` is sorted by stable slot identity, so fallback numbering is
+        // independent of keyring enumeration order and stays stable when
+        // other records are renamed.
         let explicit_names: Vec<&str> = raw
             .iter()
             .filter_map(|account| account.explicit_name.as_deref())
             .collect();
         ensure_unique_names(explicit_names.iter().copied())?;
         let mut used: BTreeSet<String> = explicit_names.iter().map(|name| name_key(name)).collect();
-        let mut next = 1usize;
         let mut names = Vec::with_capacity(raw.len());
-        for account in raw.iter() {
+        for (index, account) in raw.iter().enumerate() {
             if let Some(name) = &account.explicit_name {
                 names.push(name.clone());
                 continue;
             }
+            let mut number = index + 1;
             loop {
-                let candidate = format!("{FALLBACK_NAME_PREFIX}{next}");
-                next += 1;
+                let candidate = format!("{FALLBACK_NAME_PREFIX}{number}");
+                number += 1;
                 if used.insert(name_key(&candidate)) {
                     names.push(candidate);
                     break;

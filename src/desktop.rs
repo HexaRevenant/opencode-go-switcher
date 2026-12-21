@@ -1468,30 +1468,13 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             ));
             update_controls(widgets, shared);
         }
-        Ok(slot) => {
-            {
-                let mut state = shared.borrow_mut();
-                state.accounts.push(AccountEntry {
-                    slot: slot.clone(),
-                    name: name.clone(),
-                    token: Some(token),
-                    invalid: false,
-                    stored: true,
-                });
-                state
-                    .accounts
-                    .sort_by(|left, right| left.slot.cmp(&right.slot));
-                state.preferred_slot = state.selected_slot.clone();
-                state.revision = state.revision.wrapping_add(1);
-            }
+        Ok(_slot) => {
+            load_slots(widgets, shared);
             widgets.new_name_entry.set_text("");
             widgets.feedback_label.set_text(&format!(
                 "Account \"{}\" saved in the keyring. It has not been applied to any device.",
                 name
             ));
-            clear_results(widgets, shared);
-            rebuild_account_list(widgets, shared);
-            update_controls(widgets, shared);
         }
     }
 }
@@ -1634,25 +1617,12 @@ fn on_rename_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             update_controls(widgets, shared);
         }
         Ok(()) => {
-            {
-                let mut state = shared.borrow_mut();
-                if let Some(account) = state
-                    .accounts
-                    .iter_mut()
-                    .find(|account| account.slot == slot)
-                {
-                    account.name = name.clone();
-                }
-                state.revision = state.revision.wrapping_add(1);
-            }
+            load_slots(widgets, shared);
             widgets.rename_entry.set_text("");
             widgets.feedback_label.set_text(&format!(
                 "Selected account renamed to \"{}\". It has not been applied to any device.",
                 name
             ));
-            clear_results(widgets, shared);
-            rebuild_account_list(widgets, shared);
-            update_controls(widgets, shared);
         }
     }
 }

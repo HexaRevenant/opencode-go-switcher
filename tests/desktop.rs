@@ -3954,7 +3954,7 @@ fn store_fallback_names_are_enumeration_order_independent_and_collision_safe() {
     let expected = vec![
         ("slot-a".to_string(), "Saved account 1".to_string()),
         ("slot-m".to_string(), "Named".to_string()),
-        ("slot-z".to_string(), "Saved account 2".to_string()),
+        ("slot-z".to_string(), "Saved account 3".to_string()),
     ];
     assert_eq!(load_account_pairs(&mut store_forward), expected);
     assert_eq!(load_account_pairs(&mut store_reverse), expected);
@@ -4479,5 +4479,282 @@ fn desktop_keyboard_and_mouse_select_non_first_and_confirm_exact_selected_token(
         assert!(app.result_summary.text().contains("Bravo"));
         assert!(!app.result_summary.text().contains("Alpha"));
         assert!(!window_text(&app).contains("sk-fake"));
+    });
+}
+
+#[test]
+fn rename_first_legacy_account_then_confirm_second_dispatches_selected_token() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "A",
+            "OpenCode Go token slot A",
+            "sk-fake-legacy-a",
+        );
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "B",
+            "OpenCode Go token slot B",
+            "sk-fake-legacy-b",
+        );
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "user-work",
+            "Trabajo ñandú",
+            "sk-fake-work",
+        );
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Updated,
+            Vec::new(),
+        )));
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        assert_eq!(app.account_slots(), vec!["A", "B", "user-work"]);
+        assert_eq!(
+            app.account_names(),
+            vec!["Saved account 1", "Saved account 2", "Trabajo ñandú"]
+        );
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert!(window_text(&app).contains("Active for Apply: none"));
+
+        app.account_list.grab_focus();
+        drain_events();
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        assert_eq!(app.selected_account_slot(), "A");
+        assert_eq!(
+            app.selected_account_name().as_deref(),
+            Some("Saved account 1")
+        );
+
+        app.rename_entry.set_text("Principal");
+        app.rename_button.clicked();
+        drain_events();
+        assert_eq!(
+            backend.label_of(SECRET_SCHEMA_NAME, "A").as_deref(),
+            Some("Principal")
+        );
+        assert_eq!(
+            backend.label_of(SECRET_SCHEMA_NAME, "B").as_deref(),
+            Some("OpenCode Go token slot B")
+        );
+        assert_eq!(backend.secret("B").as_deref(), Some("sk-fake-legacy-b"));
+        assert_eq!(app.selected_account_slot(), "A");
+        assert_eq!(app.selected_account_name().as_deref(), Some("Principal"));
+        assert!(dispatch.calls().is_empty(), "rename must not dispatch");
+        assert!(window_text(&app).contains("Trabajo ñandú"));
+
+        app.new_name_entry.set_text("Nueva");
+        app.token_entry.set_text("sk-fake-nueva");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(app.selected_account_slot(), "A");
+        assert_eq!(app.selected_account_name().as_deref(), Some("Principal"));
+        assert!(dispatch.calls().is_empty(), "save must not dispatch");
+        assert!(window_text(&app).contains("Trabajo ñandú"));
+
+        app.account_list.grab_focus();
+        drain_events();
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        assert_eq!(app.selected_account_slot(), "B");
+        let shown_second = app.selected_account_name().expect("second name");
+        assert!(!shown_second.contains("sk-fake"));
+        assert!(app
+            .apply_button
+            .label()
+            .unwrap_or_default()
+            .contains(&shown_second));
+
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        assert!(app.apply_button.is_sensitive());
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation dialog");
+        let mut dialog_texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut dialog_texts);
+        let joined = dialog_texts.join("\n");
+        assert!(joined.contains(&shown_second));
+        assert!(joined.contains(DESCRIPTION));
+        assert!(!joined.contains("sk-fake-legacy-b"));
+        dialog.response(gtk::ResponseType::Ok);
+        drain_events();
+        pump_until(|| !app.running(), "confirmed dispatch completion");
+        let calls = dispatch.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "confirmed Apply for the second legacy account did not dispatch; feedback={:?}",
+            app.feedback_label.text()
+        );
+        assert_eq!(calls[0].token, "sk-fake-legacy-b");
+        assert_eq!(calls[0].selection, vec!["hexatron"]);
+
+        let mut reloaded = SecretServiceStore::with_backend(backend.clone());
+        let after: BTreeMap<String, (String, String)> = reloaded
+            .load_accounts()
+            .unwrap()
+            .into_iter()
+            .map(|account| (account.slot, (account.name, account.token.to_string())))
+            .collect();
+        assert_eq!(
+            after["A"],
+            ("Principal".to_string(), "sk-fake-legacy-a".to_string())
+        );
+        assert_eq!(
+            after["B"],
+            (
+                "Saved account 2".to_string(),
+                "sk-fake-legacy-b".to_string()
+            )
+        );
+        assert_eq!(
+            after["user-work"],
+            ("Trabajo ñandú".to_string(), "sk-fake-work".to_string())
+        );
+    });
+}
+
+#[test]
+fn rename_first_legacy_account_then_update_second_token_keeps_binding() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "A",
+            "OpenCode Go token slot A",
+            "sk-fake-legacy-a",
+        );
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "B",
+            "OpenCode Go token slot B",
+            "sk-fake-legacy-b",
+        );
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "user-work",
+            "Trabajo ñandú",
+            "sk-fake-work",
+        );
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        app.account_list.grab_focus();
+        drain_events();
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        app.rename_entry.set_text("Principal");
+        app.rename_button.clicked();
+        drain_events();
+        app.account_list.grab_focus();
+        drain_events();
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        assert_eq!(app.selected_account_slot(), "B");
+        assert_eq!(
+            app.selected_account_name().as_deref(),
+            Some("Saved account 2")
+        );
+        app.token_entry.set_text("sk-fake-b-updated");
+        app.update_button.clicked();
+        drain_events();
+        assert_eq!(
+            backend.secret("B").as_deref(),
+            Some("sk-fake-b-updated"),
+            "updating the second legacy account failed with feedback={:?}",
+            app.feedback_label.text()
+        );
+        assert_eq!(backend.secret("A").as_deref(), Some("sk-fake-legacy-a"));
+        assert!(dispatch.calls().is_empty());
+    });
+}
+
+#[test]
+fn rename_collision_renumbering_updates_ui_and_keeps_selection_binding() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "a",
+            "OpenCode Go token slot a",
+            "sk-fake-a",
+        );
+        backend.insert_entry(SECRET_SCHEMA_NAME, "b", "Saved account 1", "sk-fake-b");
+        backend.insert_entry(SECRET_SCHEMA_NAME, "c", "", "sk-fake-c");
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Updated,
+            Vec::new(),
+        )));
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        assert_eq!(app.account_slots(), vec!["a", "b", "c"]);
+        assert_eq!(
+            app.account_names(),
+            vec!["Saved account 2", "Saved account 1", "Saved account 3"]
+        );
+
+        select_account(&app, "b");
+        app.rename_entry.set_text("Other");
+        app.rename_button.clicked();
+        drain_events();
+        assert_eq!(
+            backend.label_of(SECRET_SCHEMA_NAME, "b").as_deref(),
+            Some("Other")
+        );
+        assert_eq!(
+            backend.label_of(SECRET_SCHEMA_NAME, "a").as_deref(),
+            Some("OpenCode Go token slot a")
+        );
+        assert_eq!(
+            backend.label_of(SECRET_SCHEMA_NAME, "c").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            app.account_names(),
+            vec!["Saved account 1", "Other", "Saved account 3"]
+        );
+        assert_active_account(&app, "b", "Other");
+
+        select_account(&app, "a");
+        assert_active_account(&app, "a", "Saved account 1");
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation dialog");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        assert!(texts.join("\n").contains("Saved account 1"));
+        dialog.response(gtk::ResponseType::Ok);
+        drain_events();
+        pump_until(|| !app.running(), "collision renumbering dispatch");
+        let calls = dispatch.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].token, "sk-fake-a");
+        assert_eq!(calls[0].selection, vec!["hexatron"]);
+        let mut reloaded = SecretServiceStore::with_backend(backend);
+        let names: Vec<(String, String)> = reloaded
+            .load_accounts()
+            .unwrap()
+            .into_iter()
+            .map(|account| (account.slot, account.name))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("a".to_string(), "Saved account 1".to_string()),
+                ("b".to_string(), "Other".to_string()),
+                ("c".to_string(), "Saved account 3".to_string()),
+            ]
+        );
     });
 }
