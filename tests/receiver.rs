@@ -17,7 +17,7 @@ use tempfile::TempDir;
 const ALLOWED_TOKEN_CHARS: &str =
     "-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/:@=";
 
-const INVALID_REPORT_LINE: &str = r#"{"schema":"opencode-go-switcher.receiver.v1","ok":false,"result":"invalid_input","exit_code":2,"clients":{"pi":{"status":"skipped","reason":"not_attempted"},"gentle_shell":{"status":"skipped","reason":"not_attempted"},"hermes":{"status":"skipped","reason":"not_attempted"}}}"#;
+const INVALID_REPORT_LINE: &str = r#"{"schema":"opencode-go-switcher.receiver.v2","ok":false,"result":"invalid_input","exit_code":2,"clients":{"pi":{"status":"skipped","reason":"not_attempted"},"gentle_shell":{"status":"skipped","reason":"not_attempted"},"hermes":{"status":"skipped","reason":"not_attempted"},"token_bar":{"status":"skipped","reason":"not_attempted"},"opencode":{"status":"skipped","reason":"not_attempted"}}}"#;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TreeEntry {
@@ -101,6 +101,22 @@ fn hermes_env(home: &Path) -> PathBuf {
     hermes_dir(home).join(".env")
 }
 
+fn token_bar_dir(home: &Path) -> PathBuf {
+    home.join(".config").join("token-bar")
+}
+
+fn token_bar_credentials(home: &Path) -> PathBuf {
+    token_bar_dir(home).join("credentials.json")
+}
+
+fn opencode_dir(home: &Path) -> PathBuf {
+    home.join(".local").join("share").join("opencode")
+}
+
+fn opencode_auth(home: &Path) -> PathBuf {
+    opencode_dir(home).join("auth.json")
+}
+
 fn make_pi(home: &Path, data: Value) -> PathBuf {
     let path = pi_auth(home);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -140,6 +156,34 @@ fn make_hermes_raw(home: &Path, raw: &[u8]) -> PathBuf {
     path
 }
 
+fn make_token_bar(home: &Path, data: Value) -> PathBuf {
+    let path = token_bar_credentials(home);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+    path
+}
+
+fn make_token_bar_raw(home: &Path, raw: &[u8]) -> PathBuf {
+    let path = token_bar_credentials(home);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, raw).unwrap();
+    path
+}
+
+fn make_opencode(home: &Path, data: Value) -> PathBuf {
+    let path = opencode_auth(home);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+    path
+}
+
+fn make_opencode_raw(home: &Path, raw: &[u8]) -> PathBuf {
+    let path = opencode_auth(home);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, raw).unwrap();
+    path
+}
+
 fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
@@ -157,6 +201,8 @@ fn assert_client(report: &Report, name: &str, status: Status, reason: Reason) {
         "pi" => &report.clients.pi,
         "gentle_shell" => &report.clients.gentle_shell,
         "hermes" => &report.clients.hermes,
+        "token_bar" => &report.clients.token_bar,
+        "opencode" => &report.clients.opencode,
         other => panic!("unknown client {other}"),
     };
     assert_eq!(client.status, status, "{name} status");
@@ -204,7 +250,7 @@ fn valid_token_accepts_exact_alphabet_and_512_byte_limit() {
 }
 
 #[test]
-fn toggle_a_to_b_updates_all_three_clients_without_leaks() {
+fn toggle_a_to_b_updates_all_five_clients_without_leaks() {
     let (_tmp, home) = fresh_home();
     let old_a = "sk-fabricated-old-A";
     let new_b = "sk-fabricated-new-B";
@@ -228,14 +274,43 @@ fn toggle_a_to_b_updates_all_three_clients_without_leaks() {
             "# synthetic comment\nOPENCODE_ZEN_API_KEY=zen-keep\nOPENCODE_GO_API_KEY={old_a}\nOTHER_VAR=keep\n"
         ),
     );
+    let token_bar = make_token_bar(
+        &home,
+        json!({
+            "theme": "dark",
+            "preferences": {"nested": {"enabled": true, "levels": [1, 2]}},
+            "opencodeGoKey": old_a,
+        }),
+    );
+    let opencode = make_opencode(
+        &home,
+        json!({
+            "anthropic": {
+                "type": "api",
+                "key": "sk-keep-opencode",
+                "metadata": {"region": "eu"},
+            },
+            "opencode-go": {
+                "type": "api",
+                "key": old_a,
+                "metadata": {"account": "shared"},
+            },
+            "oauth-provider": {
+                "type": "oauth",
+                "access": "access-keep",
+                "refresh": "refresh-keep",
+                "expires": 1234567890,
+            },
+        }),
+    );
 
     let report = apply(&home, new_b);
-    assert_eq!(report.schema, Schema::V1);
+    assert_eq!(report.schema, Schema::V2);
     assert_eq!(report.result, ReportResult::Updated);
     assert!(report.ok);
     assert_eq!(report.exit_code, 0);
     assert!(report.is_consistent());
-    for client in ["pi", "gentle_shell", "hermes"] {
+    for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
         assert_client(&report, client, Status::Updated, Reason::Updated);
     }
     let serialized = report_json(&report);
@@ -264,7 +339,45 @@ fn toggle_a_to_b_updates_all_three_clients_without_leaks() {
     assert!(env_text.contains(&format!("OPENCODE_GO_API_KEY={new_b}\n")));
     assert!(env_text.contains("OTHER_VAR=keep\n"));
     assert!(env_text.contains("# synthetic comment\n"));
-    for path in [&pi, &gentle, &hermes] {
+    let token_bar_data = read_json(&token_bar);
+    assert_eq!(
+        token_bar_data
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["theme", "preferences", "opencodeGoKey"]
+    );
+    assert_eq!(token_bar_data["theme"], "dark");
+    assert_eq!(
+        token_bar_data["preferences"],
+        json!({"nested": {"enabled": true, "levels": [1, 2]}})
+    );
+    assert_eq!(token_bar_data["opencodeGoKey"], new_b);
+    let opencode_data = read_json(&opencode);
+    assert_eq!(
+        opencode_data
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["anthropic", "opencode-go", "oauth-provider"]
+    );
+    assert_eq!(
+        opencode_data["opencode-go"],
+        json!({"type": "api", "key": new_b, "metadata": {"account": "shared"}})
+    );
+    assert_eq!(
+        opencode_data["anthropic"],
+        json!({"type": "api", "key": "sk-keep-opencode", "metadata": {"region": "eu"}})
+    );
+    assert_eq!(
+        opencode_data["oauth-provider"],
+        json!({"type": "oauth", "access": "access-keep", "refresh": "refresh-keep", "expires": 1234567890})
+    );
+    for path in [&pi, &gentle, &hermes, &token_bar, &opencode] {
         assert_eq!(file_mode(path), 0o600);
     }
     assert_no_tmp_files(&home);
@@ -283,6 +396,17 @@ fn toggle_a_to_b_updates_all_three_clients_without_leaks() {
     let env_text = fs::read_to_string(&hermes).unwrap();
     assert!(env_text.contains(&format!("OPENCODE_GO_API_KEY={old_a}\n")));
     assert!(!env_text.contains(new_b));
+    assert_eq!(read_json(&token_bar)["opencodeGoKey"], old_a);
+    assert_eq!(
+        read_json(&token_bar)["preferences"],
+        json!({"nested": {"enabled": true, "levels": [1, 2]}})
+    );
+    assert_eq!(
+        read_json(&opencode)["opencode-go"],
+        json!({"type": "api", "key": old_a, "metadata": {"account": "shared"}})
+    );
+    assert!(!fs::read_to_string(&token_bar).unwrap().contains(new_b));
+    assert!(!fs::read_to_string(&opencode).unwrap().contains(new_b));
 }
 
 #[test]
@@ -291,11 +415,16 @@ fn independent_profiles_create_missing_credential_files_with_private_modes() {
     fs::create_dir_all(pi_dir(&home)).unwrap();
     fs::create_dir_all(gentle_dir(&home)).unwrap();
     fs::create_dir_all(hermes_dir(&home)).unwrap();
+    fs::create_dir_all(token_bar_dir(&home)).unwrap();
+    fs::create_dir_all(opencode_dir(&home)).unwrap();
 
     let token = "sk-fabricated-created";
     let report = apply(&home, token);
     assert_eq!(report.result, ReportResult::Updated);
     assert_eq!(report.exit_code, 0);
+    for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
+        assert_client(&report, client, Status::Updated, Reason::Updated);
+    }
     assert_eq!(
         read_json(&pi_auth(&home))["opencode-go"],
         json!({"type": "api_key", "key": token})
@@ -308,7 +437,21 @@ fn independent_profiles_create_missing_credential_files_with_private_modes() {
         fs::read_to_string(hermes_env(&home)).unwrap(),
         format!("OPENCODE_GO_API_KEY={token}\n")
     );
-    for path in [pi_auth(&home), gentle_auth(&home), hermes_env(&home)] {
+    assert_eq!(
+        read_json(&token_bar_credentials(&home)),
+        json!({"opencodeGoKey": token})
+    );
+    assert_eq!(
+        read_json(&opencode_auth(&home)),
+        json!({"opencode-go": {"type": "api", "key": token}})
+    );
+    for path in [
+        pi_auth(&home),
+        gentle_auth(&home),
+        hermes_env(&home),
+        token_bar_credentials(&home),
+        opencode_auth(&home),
+    ] {
         assert_eq!(file_mode(&path), 0o600);
     }
     assert_no_tmp_files(&home);
@@ -326,13 +469,18 @@ fn existing_loose_permissions_are_restricted_to_private_modes() {
         json!({"opencode-go": {"type": "api_key", "key": "sk-old"}}),
     );
     let hermes = make_hermes(&home, "OPENCODE_GO_API_KEY=sk-old\n");
-    for path in [&pi, &gentle, &hermes] {
+    let token_bar = make_token_bar(&home, json!({"opencodeGoKey": "sk-old"}));
+    let opencode = make_opencode(
+        &home,
+        json!({"opencode-go": {"type": "api", "key": "sk-old"}}),
+    );
+    for path in [&pi, &gentle, &hermes, &token_bar, &opencode] {
         chmod(path, 0o644);
     }
 
     let report = apply(&home, "sk-new-token");
     assert_eq!(report.result, ReportResult::Updated);
-    for path in [&pi, &gentle, &hermes] {
+    for path in [&pi, &gentle, &hermes, &token_bar, &opencode] {
         assert_eq!(file_mode(path), 0o600);
     }
 }
@@ -354,8 +502,13 @@ fn missing_profiles_are_skipped_without_creating_directories() {
         Reason::ProfileMissing,
     );
     assert_client(&report, "hermes", Status::Updated, Reason::Updated);
+    for client in ["token_bar", "opencode"] {
+        assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+    }
     assert!(!pi_dir(&home).exists());
     assert!(!gentle_root(&home).exists());
+    assert!(!home.join(".config").exists());
+    assert!(!home.join(".local").exists());
     assert_eq!(
         fs::read_to_string(hermes_env(&home)).unwrap(),
         "OPENCODE_ZEN_API_KEY=zen-keep\nOPENCODE_GO_API_KEY=sk-fabricated-hermes-only\n"
@@ -372,7 +525,7 @@ fn no_existing_profiles_returns_no_profiles_without_side_effects() {
     assert_eq!(report.exit_code, 3);
     assert!(!report.ok);
     assert!(report.is_consistent());
-    for client in ["pi", "gentle_shell", "hermes"] {
+    for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
         assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
     }
     assert_eq!(tree_state(&home), before);
@@ -400,11 +553,16 @@ fn gentle_link_config_shares_pi_profile() {
         Reason::SharedWithPi,
     );
     assert_client(&report, "hermes", Status::Skipped, Reason::ProfileMissing);
+    for client in ["token_bar", "opencode"] {
+        assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+    }
     assert_eq!(
         read_json(&pi)["opencode-go"],
         json!({"type": "api_key", "key": "sk-fabricated-shared"})
     );
     assert!(!gentle_dir(&home).exists());
+    assert!(!home.join(".config").exists());
+    assert!(!home.join(".local").exists());
     assert_eq!(
         fs::read_to_string(&config).unwrap(),
         "{\"home\": \"link\"}\n"
@@ -430,6 +588,9 @@ fn gentle_link_config_without_pi_skips_linked_to_missing_pi() {
         Reason::LinkedToMissingPi,
     );
     assert_client(&report, "hermes", Status::Skipped, Reason::ProfileMissing);
+    for client in ["token_bar", "opencode"] {
+        assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+    }
     assert_eq!(tree_state(&home), before);
 }
 
@@ -595,6 +756,9 @@ fn partial_failure_updates_good_profiles_and_leaves_corrupt_untouched() {
     assert_client(&report, "pi", Status::Updated, Reason::Updated);
     assert_client(&report, "gentle_shell", Status::Failed, Reason::CorruptJson);
     assert_client(&report, "hermes", Status::Updated, Reason::Updated);
+    for client in ["token_bar", "opencode"] {
+        assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+    }
     assert_eq!(
         read_json(&pi)["opencode-go"],
         json!({"type": "api_key", "key": "sk-fabricated-partial"})
@@ -622,6 +786,9 @@ fn all_failed_returns_failed_with_unchanged_files() {
     assert_client(&report, "pi", Status::Failed, Reason::CorruptJson);
     assert_client(&report, "gentle_shell", Status::Failed, Reason::CorruptJson);
     assert_client(&report, "hermes", Status::Failed, Reason::AmbiguousEnvKey);
+    for client in ["token_bar", "opencode"] {
+        assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+    }
     assert_eq!(tree_state(&home), before);
 }
 
@@ -643,7 +810,9 @@ fn failed_pi_profile_fails_shared_gentle_shell() {
         Status::Failed,
         Reason::SharedProfileFailed,
     );
-    assert_client(&report, "hermes", Status::Skipped, Reason::ProfileMissing);
+    for client in ["hermes", "token_bar", "opencode"] {
+        assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+    }
 }
 
 #[test]
@@ -1231,6 +1400,11 @@ fn invalid_token_returns_fixed_report_without_echo_or_side_effects() {
         json!({"opencode-go": {"type": "api_key", "key": "sk-old-a"}}),
     );
     make_hermes(&home, "OPENCODE_GO_API_KEY=sk-old-a\n");
+    make_token_bar(&home, json!({"opencodeGoKey": "sk-old-a"}));
+    make_opencode(
+        &home,
+        json!({"opencode-go": {"type": "api", "key": "sk-old-a"}}),
+    );
     let before = tree_state(&home);
     let too_long = "a".repeat(MAX_TOKEN_BYTES + 1);
     let invalid_inputs = [
@@ -1254,9 +1428,9 @@ fn invalid_token_returns_fixed_report_without_echo_or_side_effects() {
         assert_eq!(report.result, ReportResult::InvalidInput);
         assert_eq!(report.exit_code, 2);
         assert!(!report.ok);
-        assert_eq!(report.schema, Schema::V1);
+        assert_eq!(report.schema, Schema::V2);
         assert!(report.is_consistent());
-        for client in ["pi", "gentle_shell", "hermes"] {
+        for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
             assert_client(&report, client, Status::Skipped, Reason::NotAttempted);
         }
         assert_eq!(report_json(&report), INVALID_REPORT_LINE);
@@ -1275,6 +1449,8 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
     make_pi(&home, json!({}));
     make_gentle(&home, json!({}));
     make_hermes(&home, "OPENCODE_GO_API_KEY=old\n");
+    make_token_bar(&home, json!({"opencodeGoKey": "old"}));
+    make_opencode(&home, json!({"opencode-go": {"type": "api", "key": "old"}}));
     let report = apply(&home, "sk-fabricated-typed");
     assert_eq!(report.result, ReportResult::Updated);
     let json_text = report_json(&report);
@@ -1299,9 +1475,9 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["pi", "gentle_shell", "hermes"]
+        ["pi", "gentle_shell", "hermes", "token_bar", "opencode"]
     );
-    for client in ["pi", "gentle_shell", "hermes"] {
+    for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
         assert_eq!(
             value["clients"][client]
                 .as_object()
@@ -1329,7 +1505,7 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
     assert!(serde_json::from_value::<Report>(extra_top).is_err());
 
     let mut bad_schema = value.clone();
-    bad_schema["schema"] = json!("opencode-go-switcher.receiver.v2");
+    bad_schema["schema"] = json!("opencode-go-switcher.receiver.v1");
     assert!(serde_json::from_value::<Report>(bad_schema).is_err());
 
     let mut bad_result = value.clone();
@@ -1358,6 +1534,19 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
         .remove("hermes");
     assert!(serde_json::from_value::<Report>(missing_client).is_err());
 
+    for missing in ["token_bar", "opencode"] {
+        let mut missing_new = value.clone();
+        missing_new["clients"]
+            .as_object_mut()
+            .unwrap()
+            .remove(missing);
+        assert!(serde_json::from_value::<Report>(missing_new).is_err());
+    }
+
+    let mut stale_v1 = value.clone();
+    stale_v1["schema"] = json!("opencode-go-switcher.receiver.v1");
+    assert!(serde_json::from_value::<Report>(stale_v1).is_err());
+
     let mut extra_field = value.clone();
     extra_field["clients"]["pi"]["detail"] = json!("secret");
     assert!(serde_json::from_value::<Report>(extra_field).is_err());
@@ -1368,7 +1557,7 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
 
     let duplicate = json_text.replacen(
         "\"schema\":",
-        "\"schema\":\"opencode-go-switcher.receiver.v1\",\"schema\":",
+        "\"schema\":\"opencode-go-switcher.receiver.v2\",\"schema\":",
         1,
     );
     assert!(serde_json::from_str::<Report>(&duplicate).is_err());
@@ -1385,6 +1574,12 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
     inconsistent = report.clone();
     inconsistent.clients.pi.status = Status::Failed;
     assert!(!inconsistent.is_consistent());
+    inconsistent = report.clone();
+    inconsistent.clients.token_bar.status = Status::Failed;
+    assert!(!inconsistent.is_consistent());
+    inconsistent = report.clone();
+    inconsistent.clients.opencode.status = Status::Failed;
+    assert!(!inconsistent.is_consistent());
 
     assert_eq!(ReportResult::Updated.exit_code(), 0);
     assert_eq!(ReportResult::Failed.exit_code(), 1);
@@ -1395,7 +1590,7 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
 
 #[test]
 fn baseline_fixtures_match_established_receiver_output() {
-    const A2B_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v1","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"}}}"#;
+    const A2B_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"updated","reason":"updated"}}}"#;
     const A2B_PI: &str = r#"{
   "anthropic": {
     "type": "api_key",
@@ -1414,6 +1609,20 @@ fn baseline_fixtures_match_established_receiver_output() {
   "openai": {
     "type": "api_key",
     "key": "sk-keep-openai"
+  }
+}"#;
+    const A2B_TOKEN_BAR: &str = r#"{
+  "theme": "dark",
+  "opencodeGoKey": "sk-fabricated-new-B"
+}"#;
+    const A2B_OPENCODE: &str = r#"{
+  "anthropic": {
+    "type": "api",
+    "key": "sk-keep-opencode"
+  },
+  "opencode-go": {
+    "type": "api",
+    "key": "sk-fabricated-new-B"
   }
 }"#;
     {
@@ -1436,6 +1645,17 @@ fn baseline_fixtures_match_established_receiver_output() {
             &home,
             "# synthetic comment\nOPENCODE_ZEN_API_KEY=zen-keep\nOPENCODE_GO_API_KEY=sk-fabricated-old-A\nOTHER_VAR=keep\n",
         );
+        let token_bar = make_token_bar(
+            &home,
+            json!({"theme": "dark", "opencodeGoKey": "sk-fabricated-old-A"}),
+        );
+        let opencode = make_opencode(
+            &home,
+            json!({
+                "anthropic": {"type": "api", "key": "sk-keep-opencode"},
+                "opencode-go": {"type": "api", "key": "sk-fabricated-old-A"},
+            }),
+        );
         let report = apply(&home, "sk-fabricated-new-B");
         assert_eq!(report_json(&report), A2B_REPORT);
         assert_eq!(fs::read_to_string(&pi).unwrap(), A2B_PI);
@@ -1444,6 +1664,8 @@ fn baseline_fixtures_match_established_receiver_output() {
             fs::read_to_string(&hermes).unwrap(),
             "# synthetic comment\nOPENCODE_ZEN_API_KEY=zen-keep\nOPENCODE_GO_API_KEY=sk-fabricated-new-B\nOTHER_VAR=keep\n"
         );
+        assert_eq!(fs::read_to_string(&token_bar).unwrap(), A2B_TOKEN_BAR);
+        assert_eq!(fs::read_to_string(&opencode).unwrap(), A2B_OPENCODE);
     }
     {
         let (_tmp, home) = fresh_home();
@@ -1456,7 +1678,7 @@ fn baseline_fixtures_match_established_receiver_output() {
         let report = apply(&home, "sk-fabricated-partial");
         assert_eq!(
             report_json(&report),
-            r#"{"schema":"opencode-go-switcher.receiver.v1","ok":false,"result":"partial","exit_code":4,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"failed","reason":"corrupt_json"},"hermes":{"status":"updated","reason":"updated"}}}"#
+            r#"{"schema":"opencode-go-switcher.receiver.v2","ok":false,"result":"partial","exit_code":4,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"failed","reason":"corrupt_json"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"}}}"#
         );
         assert_eq!(
             fs::read_to_string(&pi).unwrap(),
@@ -1479,7 +1701,7 @@ fn baseline_fixtures_match_established_receiver_output() {
         let report = apply(&home, "sk-fabricated-shared");
         assert_eq!(
             report_json(&report),
-            r#"{"schema":"opencode-go-switcher.receiver.v1","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"shared_with_pi"},"hermes":{"status":"skipped","reason":"profile_missing"}}}"#
+            r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"shared_with_pi"},"hermes":{"status":"skipped","reason":"profile_missing"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"}}}"#
         );
         assert_eq!(
             fs::read_to_string(&pi).unwrap(),
@@ -1495,7 +1717,7 @@ fn baseline_fixtures_match_established_receiver_output() {
         let report = apply(&home, "sk-fabricated-crlf");
         assert_eq!(
             report_json(&report),
-            r#"{"schema":"opencode-go-switcher.receiver.v1","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"skipped","reason":"profile_missing"},"gentle_shell":{"status":"skipped","reason":"profile_missing"},"hermes":{"status":"updated","reason":"updated"}}}"#
+            r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"skipped","reason":"profile_missing"},"gentle_shell":{"status":"skipped","reason":"profile_missing"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"}}}"#
         );
         assert_eq!(
             fs::read(&hermes).unwrap(),

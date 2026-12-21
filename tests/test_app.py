@@ -48,6 +48,7 @@ ALL_IDS = [
     "unnamed",
     "macbook-neo",
 ]
+CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
 TOKENS = {"A": "sk-fake-slot-A", "B": "sk-fake-slot-B"}
 INVENTORY = {
     "hexatron": ("Hexatron", ["192.168.1.31"]),
@@ -169,22 +170,24 @@ def make_device(device_id, result="updated", reason=None, clients=None, transpor
         }[result]
     if clients is None:
         if result == "updated":
-            clients = {name: make_client() for name in ("pi", "gentle_shell", "hermes")}
+            clients = {name: make_client() for name in CLIENTS}
         elif result == "partial":
             clients = {
                 "pi": make_client(),
                 "gentle_shell": make_client("skipped"),
                 "hermes": make_client("failed"),
+                "token_bar": make_client("skipped"),
+                "opencode": make_client("failed"),
             }
         elif result == "failed":
             clients = {
                 name: make_client("skipped", "not_attempted")
-                for name in ("pi", "gentle_shell", "hermes")
+                for name in CLIENTS
             }
         else:
             clients = {
                 name: make_client("skipped", "profile_missing")
-                for name in ("pi", "gentle_shell", "hermes")
+                for name in CLIENTS
             }
     return {
         "id": device_id,
@@ -201,7 +204,7 @@ def make_device(device_id, result="updated", reason=None, clients=None, transpor
 def make_report(result, devices):
     exit_codes = {"updated": 0, "failed": 1, "invalid_input": 2, "no_profiles": 3, "partial": 4}
     return {
-        "schema": "opencode-go-switcher.fleet.v1",
+        "schema": "opencode-go-switcher.fleet.v2",
         "ok": result == "updated",
         "result": result,
         "exit_code": exit_codes[result],
@@ -451,6 +454,8 @@ class AppTest(unittest.TestCase):
         self.assertNotIn("online", joined.lower())
         self.assertNotIn("offline", joined.lower())
         self.assertNotIn("sk-fake", joined)
+        self.assertIn("Token Bar", joined)
+        self.assertIn("Pi, Gentle Shell, Hermes, Token Bar, and OpenCode", joined)
         self.assertFalse(app.token_entry.get_visibility())
         self.assertEqual(set(app.slot_radios), {"A", "B"})
         self.assertEqual(app.slot_state_labels["A"].get_text(), "Empty")
@@ -848,6 +853,8 @@ class AppTest(unittest.TestCase):
                     "pi": make_client("updated"),
                     "gentle_shell": make_client("skipped", "profile_missing"),
                     "hermes": make_client("failed", "corrupt_env"),
+                    "token_bar": make_client("failed", "corrupt_json"),
+                    "opencode": make_client("skipped", "profile_missing"),
                 },
             ),
             make_device("windows", result="failed", reason="ssh_failed"),
@@ -865,6 +872,8 @@ class AppTest(unittest.TestCase):
                     "pi": make_client("skipped", "profile_missing"),
                     "gentle_shell": make_client("skipped", "linked_to_missing_pi"),
                     "hermes": make_client("skipped", "profile_missing"),
+                    "token_bar": make_client("skipped", "profile_missing"),
+                    "opencode": make_client("skipped", "profile_missing"),
                 },
                 address="192.168.1.77",
             ),
@@ -885,45 +894,59 @@ class AppTest(unittest.TestCase):
         self.assertIn("not full success", app.result_detail.get_text().lower())
         headers = [
             app.results_grid.get_child_at(column, 0).get_text()
-            for column in range(5)
+            for column in range(7)
         ]
         self.assertEqual(
-            headers, ["Device", "Pi", "Gentle Shell", "Hermes", "Device result"]
+            headers,
+            [
+                "Device",
+                "Pi",
+                "Gentle Shell",
+                "Hermes",
+                "Token Bar",
+                "OpenCode",
+                "Device result",
+            ],
         )
         hexatron = [
             app.results_grid.get_child_at(column, 1).get_text()
-            for column in range(5)
+            for column in range(7)
         ]
         self.assertIn("Hexatron", hexatron[0])
         self.assertEqual(hexatron[1], "Updated")
         self.assertEqual(hexatron[2], "Skipped — profile missing")
         self.assertEqual(hexatron[3], "Failed — corrupt .env")
-        self.assertEqual(hexatron[4], "Partial — some clients skipped")
+        self.assertEqual(hexatron[4], "Failed — corrupt JSON")
+        self.assertEqual(hexatron[5], "Skipped — profile missing")
+        self.assertEqual(hexatron[6], "Partial — some clients skipped")
         windows = [
             app.results_grid.get_child_at(column, 2).get_text()
-            for column in range(5)
+            for column in range(7)
         ]
-        self.assertEqual(windows[1], "Skipped — not attempted")
-        self.assertEqual(windows[2], "Skipped — not attempted")
-        self.assertEqual(windows[3], "Skipped — not attempted")
-        self.assertEqual(windows[4], "Failed — SSH failed")
+        for column in range(1, 6):
+            self.assertEqual(windows[column], "Skipped — not attempted")
+        self.assertEqual(windows[6], "Failed — SSH failed")
         legion = [
             app.results_grid.get_child_at(column, 3).get_text()
-            for column in range(5)
+            for column in range(7)
         ]
         self.assertIn("local update", legion[0])
-        self.assertEqual(legion[1:], ["Updated", "Updated", "Updated", "Updated"])
+        self.assertEqual(legion[1:], ["Updated"] * 6)
         unnamed = [
             app.results_grid.get_child_at(column, 4).get_text()
-            for column in range(5)
+            for column in range(7)
         ]
         self.assertIn("Windows (.77) — 192.168.1.77", unnamed[0])
         self.assertNotIn("192.168.1.60", unnamed[0])
         self.assertEqual(unnamed[2], "Skipped — linked Pi profile missing")
-        self.assertEqual(unnamed[4], "No profiles found")
+        self.assertEqual(unnamed[4], "Skipped — profile missing")
+        self.assertEqual(unnamed[5], "Skipped — profile missing")
+        self.assertEqual(unnamed[6], "No profiles found")
         restart = app.result_restart.get_text()
         self.assertIn("restart", restart.lower())
         self.assertIn("Hermes gateway", restart)
+        self.assertIn("Token Bar", restart)
+        self.assertIn("OpenCode", restart)
         self.assertIn("new session", restart.lower())
         all_text = "\n".join(self.window_texts(app))
         self.assertNotIn("online", all_text.lower())
@@ -950,7 +973,7 @@ class AppTest(unittest.TestCase):
         drain_events()
         app.confirm_dialog.response(Gtk.ResponseType.OK)
         pump_until(self, lambda: not app.running, "obsolete reason render")
-        cell = app.results_grid.get_child_at(4, 1).get_text()
+        cell = app.results_grid.get_child_at(6, 1).get_text()
         self.assertEqual(cell, "Failed — unknown reason")
         self.assertNotIn("preflight", "\n".join(self.window_texts(app)).lower())
 
@@ -1004,7 +1027,7 @@ class AppTest(unittest.TestCase):
             self.assertNotIn("Complete", app.result_summary.get_text())
             self.assertIn(
                 "Failed — SSH failed",
-                app.results_grid.get_child_at(4, 1).get_text(),
+                app.results_grid.get_child_at(6, 1).get_text(),
             )
             dispatch.report = {
                 "result": ["hostile"],
@@ -1226,6 +1249,34 @@ class AppTest(unittest.TestCase):
                 f"OPENCODE_ZEN_API_KEY=keep-zen\nOPENCODE_GO_API_KEY={old}\nKEEP=1\n",
                 encoding="utf-8",
             )
+            token_bar = home / ".config" / "token-bar" / "credentials.json"
+            token_bar.parent.mkdir(parents=True, exist_ok=True)
+            token_bar.write_text(
+                json.dumps(
+                    {
+                        "theme": "dark",
+                        "opencodeGoKey": old,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            opencode = home / ".local" / "share" / "opencode" / "auth.json"
+            opencode.parent.mkdir(parents=True, exist_ok=True)
+            opencode.write_text(
+                json.dumps(
+                    {
+                        "anthropic": {"type": "api", "key": "keep-opencode"},
+                        "opencode-go": {
+                            "type": "api",
+                            "key": old,
+                            "metadata": {"account": "shared"},
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
 
         def key_for(home):
             home = Path(home)
@@ -1238,7 +1289,23 @@ class AppTest(unittest.TestCase):
                 )
             )
             hermes = (home / ".hermes" / ".env").read_text(encoding="utf-8")
-            return pi["opencode-go"]["key"], gentle["opencode-go"]["key"], hermes
+            token_bar = json.loads(
+                (home / ".config" / "token-bar" / "credentials.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            opencode = json.loads(
+                (home / ".local" / "share" / "opencode" / "auth.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            return (
+                pi["opencode-go"]["key"],
+                gentle["opencode-go"]["key"],
+                hermes,
+                token_bar,
+                opencode,
+            )
 
         remote_homes = [Path(homes[a]) for a in (
             "192.168.1.31",
@@ -1283,11 +1350,25 @@ class AppTest(unittest.TestCase):
 
         def assert_all_homes(token):
             for home in remote_homes + [local_home]:
-                pi_key, gentle_key, hermes = key_for(home)
+                pi_key, gentle_key, hermes, token_bar, opencode = key_for(home)
                 self.assertEqual(pi_key, token)
                 self.assertEqual(gentle_key, token)
                 self.assertIn(f"OPENCODE_GO_API_KEY={token}\n", hermes)
                 self.assertIn("OPENCODE_ZEN_API_KEY=keep-zen\n", hermes)
+                self.assertEqual(token_bar["theme"], "dark")
+                self.assertEqual(token_bar["opencodeGoKey"], token)
+                self.assertEqual(
+                    opencode["opencode-go"],
+                    {
+                        "type": "api",
+                        "key": token,
+                        "metadata": {"account": "shared"},
+                    },
+                )
+                self.assertEqual(
+                    opencode["anthropic"],
+                    {"type": "api", "key": "keep-opencode"},
+                )
 
         def load_entries():
             return [
@@ -1318,7 +1399,7 @@ class AppTest(unittest.TestCase):
                 expected_device_cells,
             )
             for row in range(1, 7):
-                for column in range(1, 5):
+                for column in range(1, 7):
                     self.assertEqual(
                         app.results_grid.get_child_at(column, row).get_text(),
                         "Updated",
@@ -1391,20 +1472,30 @@ class AppTest(unittest.TestCase):
             pump_until(self, lambda: not app.running, "real fleet subset dispatch")
             self.assertIn("Complete", app.result_summary.get_text())
             for home in (Path(homes["192.168.1.42"]), local_home):
-                pi_key, gentle_key, hermes = key_for(home)
+                pi_key, gentle_key, hermes, token_bar, opencode = key_for(home)
                 self.assertEqual(pi_key, TOKENS["A"])
                 self.assertEqual(gentle_key, TOKENS["A"])
                 self.assertIn(f"OPENCODE_GO_API_KEY={TOKENS['A']}\n", hermes)
+                self.assertEqual(token_bar["opencodeGoKey"], TOKENS["A"])
+                self.assertEqual(
+                    opencode["opencode-go"]["key"], TOKENS["A"]
+                )
             for address in (
                 "192.168.1.31",
                 "192.168.1.17",
                 "192.168.1.77",
                 "192.168.1.97",
             ):
-                pi_key, gentle_key, hermes = key_for(Path(homes[address]))
+                pi_key, gentle_key, hermes, token_bar, opencode = key_for(
+                    Path(homes[address])
+                )
                 self.assertEqual(pi_key, TOKENS["B"])
                 self.assertEqual(gentle_key, TOKENS["B"])
                 self.assertIn(f"OPENCODE_GO_API_KEY={TOKENS['B']}\n", hermes)
+                self.assertEqual(token_bar["opencodeGoKey"], TOKENS["B"])
+                self.assertEqual(
+                    opencode["opencode-go"]["key"], TOKENS["B"]
+                )
             entries = load_entries()
             self.assertEqual(len(entries), 11)
             self.assertEqual(entries[-1]["destination"], "192.168.1.42")

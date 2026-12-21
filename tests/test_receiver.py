@@ -18,8 +18,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 RECEIVER = ROOT / "receiver.py"
-SCHEMA = "opencode-go-switcher.receiver.v1"
-CLIENTS = ("pi", "gentle_shell", "hermes")
+SCHEMA = "opencode-go-switcher.receiver.v2"
+CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
 
 
 def _tree_state(root):
@@ -162,6 +162,18 @@ class ReceiverTest(unittest.TestCase):
     def hermes_env(self, home=None):
         return self.hermes_dir(home) / ".env"
 
+    def token_bar_dir(self, home=None):
+        return (home or self.home) / ".config" / "token-bar"
+
+    def token_bar_credentials(self, home=None):
+        return self.token_bar_dir(home) / "credentials.json"
+
+    def opencode_dir(self, home=None):
+        return (home or self.home) / ".local" / "share" / "opencode"
+
+    def opencode_auth(self, home=None):
+        return self.opencode_dir(home) / "auth.json"
+
     def make_pi(self, data=None, raw=None, mode=None, home=None):
         auth = self.pi_auth(home)
         auth.parent.mkdir(parents=True, exist_ok=True)
@@ -195,12 +207,34 @@ class ReceiverTest(unittest.TestCase):
             os.chmod(env_path, mode)
         return env_path
 
+    def make_token_bar(self, data=None, raw=None, mode=None, home=None):
+        path = self.token_bar_credentials(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if raw is not None:
+            path.write_bytes(raw)
+        elif data is not None:
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if mode is not None and os.name == "posix":
+            os.chmod(path, mode)
+        return path
+
+    def make_opencode(self, data=None, raw=None, mode=None, home=None):
+        path = self.opencode_auth(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if raw is not None:
+            path.write_bytes(raw)
+        elif data is not None:
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if mode is not None and os.name == "posix":
+            os.chmod(path, mode)
+        return path
+
     def read_json(self, path):
         return json.loads(path.read_text(encoding="utf-8"))
 
     # -- core update behavior -------------------------------------------
 
-    def test_toggle_a_to_b_updates_all_three_clients_without_leaks(self):
+    def test_toggle_a_to_b_updates_all_five_clients_without_leaks(self):
         old_a = "sk-fabricated-old-A"
         new_b = "sk-fabricated-new-B"
         pi = self.make_pi(
@@ -220,6 +254,33 @@ class ReceiverTest(unittest.TestCase):
             "OPENCODE_ZEN_API_KEY=zen-keep\n"
             f"OPENCODE_GO_API_KEY={old_a}\n"
             "OTHER_VAR=keep\n"
+        )
+        token_bar = self.make_token_bar(
+            {
+                "theme": "dark",
+                "preferences": {"nested": {"enabled": True, "levels": [1, 2]}},
+                "opencodeGoKey": old_a,
+            }
+        )
+        opencode = self.make_opencode(
+            {
+                "anthropic": {
+                    "type": "api",
+                    "key": "sk-keep-opencode",
+                    "metadata": {"region": "eu"},
+                },
+                "opencode-go": {
+                    "type": "api",
+                    "key": old_a,
+                    "metadata": {"account": "shared"},
+                },
+                "oauth-provider": {
+                    "type": "oauth",
+                    "access": "access-keep",
+                    "refresh": "refresh-keep",
+                    "expires": 1234567890,
+                },
+            }
         )
 
         proc = self.run_cli((new_b + "\n").encode("ascii"))
@@ -254,12 +315,49 @@ class ReceiverTest(unittest.TestCase):
         self.assertIn(f"OPENCODE_GO_API_KEY={new_b}\n", env_text)
         self.assertIn("OTHER_VAR=keep\n", env_text)
         self.assertIn("# synthetic comment\n", env_text)
+        token_bar_data = self.read_json(token_bar)
+        self.assertEqual(list(token_bar_data), ["theme", "preferences", "opencodeGoKey"])
+        self.assertEqual(token_bar_data["theme"], "dark")
+        self.assertEqual(
+            token_bar_data["preferences"],
+            {"nested": {"enabled": True, "levels": [1, 2]}},
+        )
+        self.assertEqual(token_bar_data["opencodeGoKey"], new_b)
+        opencode_data = self.read_json(opencode)
+        self.assertEqual(
+            list(opencode_data),
+            ["anthropic", "opencode-go", "oauth-provider"],
+        )
+        self.assertEqual(
+            opencode_data["opencode-go"],
+            {
+                "type": "api",
+                "key": new_b,
+                "metadata": {"account": "shared"},
+            },
+        )
+        self.assertEqual(
+            opencode_data["anthropic"],
+            {
+                "type": "api",
+                "key": "sk-keep-opencode",
+                "metadata": {"region": "eu"},
+            },
+        )
+        self.assertEqual(
+            opencode_data["oauth-provider"],
+            {
+                "type": "oauth",
+                "access": "access-keep",
+                "refresh": "refresh-keep",
+                "expires": 1234567890,
+            },
+        )
         if os.name == "posix":
-            self.assertEqual(stat.S_IMODE(pi.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(gentle.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(hermes.stat().st_mode), 0o600)
+            for path in (pi, gentle, hermes, token_bar, opencode):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
-        # Toggle back B -> A; both stored credentials must change again.
+        # Toggle back B -> A; all stored credentials must change again.
         proc = self.run_cli((old_a + "\r\n").encode("ascii"))
         report = self.parse_report(proc, expected_exit=0)
         self.assertEqual(report["result"], "updated")
@@ -275,17 +373,39 @@ class ReceiverTest(unittest.TestCase):
             f"OPENCODE_GO_API_KEY={old_a}\n", hermes.read_text(encoding="utf-8")
         )
         self.assertNotIn(new_b, hermes.read_text(encoding="utf-8"))
+        self.assertEqual(self.read_json(token_bar)["opencodeGoKey"], old_a)
+        self.assertEqual(
+            self.read_json(token_bar)["preferences"],
+            {"nested": {"enabled": True, "levels": [1, 2]}},
+        )
+        self.assertEqual(
+            self.read_json(opencode)["opencode-go"],
+            {"type": "api", "key": old_a, "metadata": {"account": "shared"}},
+        )
+        self.assertNotIn(new_b, token_bar.read_text(encoding="utf-8"))
+        self.assertNotIn(new_b, opencode.read_text(encoding="utf-8"))
 
     def test_independent_profiles_create_missing_auth_files_with_private_modes(self):
-        pi_auth = self.make_pi()
-        gentle_auth = self.make_gentle()
-        hermes_env = self.make_hermes()
+        self.pi_dir().mkdir(parents=True, exist_ok=True)
+        self.gentle_dir().mkdir(parents=True, exist_ok=True)
+        self.hermes_dir().mkdir(parents=True, exist_ok=True)
+        self.token_bar_dir().mkdir(parents=True, exist_ok=True)
+        self.opencode_dir().mkdir(parents=True, exist_ok=True)
+        pi_auth = self.pi_auth()
+        gentle_auth = self.gentle_auth()
+        hermes_env = self.hermes_env()
+        token_bar = self.token_bar_credentials()
+        opencode = self.opencode_auth()
 
         token = "sk-fabricated-created"
         proc = self.run_cli((token + "\n").encode("ascii"))
         report = self.parse_report(proc, expected_exit=0)
 
         self.assertEqual(report["result"], "updated")
+        for client in CLIENTS:
+            self.assertEqual(
+                report["clients"][client], {"status": "updated", "reason": "updated"}
+            )
         self.assertEqual(
             self.read_json(pi_auth)["opencode-go"],
             {"type": "api_key", "key": token},
@@ -298,10 +418,16 @@ class ReceiverTest(unittest.TestCase):
             hermes_env.read_text(encoding="utf-8"),
             f"OPENCODE_GO_API_KEY={token}\n",
         )
+        self.assertEqual(
+            self.read_json(token_bar), {"opencodeGoKey": token}
+        )
+        self.assertEqual(
+            self.read_json(opencode),
+            {"opencode-go": {"type": "api", "key": token}},
+        )
         if os.name == "posix":
-            self.assertEqual(stat.S_IMODE(pi_auth.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(gentle_auth.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(hermes_env.stat().st_mode), 0o600)
+            for path in (pi_auth, gentle_auth, hermes_env, token_bar, opencode):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_update_restricts_loose_existing_permissions(self):
         if os.name != "posix":
@@ -313,12 +439,20 @@ class ReceiverTest(unittest.TestCase):
             {"opencode-go": {"type": "api_key", "key": "sk-old"}}, mode=0o644
         )
         hermes = self.make_hermes("OPENCODE_GO_API_KEY=sk-old\n", mode=0o644)
+        token_bar = self.make_token_bar(
+            {"opencodeGoKey": "sk-old"}, mode=0o644
+        )
+        opencode = self.make_opencode(
+            {"opencode-go": {"type": "api", "key": "sk-old"}}, mode=0o644
+        )
 
         proc = self.run_cli(b"sk-new-token\n")
         self.parse_report(proc, expected_exit=0)
         self.assertEqual(stat.S_IMODE(pi.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(gentle.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(hermes.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(token_bar.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(opencode.stat().st_mode), 0o600)
 
     # -- missing and shared profiles ------------------------------------
 
@@ -343,8 +477,15 @@ class ReceiverTest(unittest.TestCase):
             report["clients"]["hermes"],
             {"status": "updated", "reason": "updated"},
         )
+        for client in ("token_bar", "opencode"):
+            self.assertEqual(
+                report["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
         self.assertFalse(self.pi_dir().exists())
         self.assertFalse((self.home / ".gentle-shell").exists())
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".local").exists())
 
     def test_no_existing_profiles_returns_no_profiles_without_side_effects(self):
         before = _tree_state(self.home)
@@ -384,11 +525,18 @@ class ReceiverTest(unittest.TestCase):
             report["clients"]["hermes"],
             {"status": "skipped", "reason": "profile_missing"},
         )
+        for client in ("token_bar", "opencode"):
+            self.assertEqual(
+                report["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
         self.assertEqual(
             self.read_json(pi_auth)["opencode-go"],
             {"type": "api_key", "key": "sk-fabricated-shared"},
         )
         self.assertFalse(self.gentle_dir().exists())
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".local").exists())
         self.assertEqual(config.read_text(encoding="utf-8"), '{"home": "link"}\n')
 
     def test_gentle_shell_link_config_without_pi_profile_does_not_create_it(self):
@@ -409,6 +557,11 @@ class ReceiverTest(unittest.TestCase):
             report["clients"]["gentle_shell"],
             {"status": "skipped", "reason": "linked_to_missing_pi"},
         )
+        for client in ("hermes", "token_bar", "opencode"):
+            self.assertEqual(
+                report["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
         self.assertEqual(_tree_state(self.home), before)
 
     def test_gentle_shell_symlink_to_pi_profile_is_shared_not_followed_for_write(self):
@@ -504,6 +657,11 @@ class ReceiverTest(unittest.TestCase):
             report["clients"]["hermes"],
             {"status": "updated", "reason": "updated"},
         )
+        for client in ("token_bar", "opencode"):
+            self.assertEqual(
+                report["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
         self.assertEqual(
             self.read_json(pi)["opencode-go"],
             {"type": "api_key", "key": "sk-fabricated-partial"},
@@ -537,6 +695,11 @@ class ReceiverTest(unittest.TestCase):
             report["clients"]["hermes"],
             {"status": "failed", "reason": "ambiguous_env_key"},
         )
+        for client in ("token_bar", "opencode"):
+            self.assertEqual(
+                report["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
         self.assertEqual(_tree_state(self.home), before)
 
     def test_failed_pi_profile_fails_shared_gentle_shell(self):
@@ -555,6 +718,11 @@ class ReceiverTest(unittest.TestCase):
             report["clients"]["gentle_shell"],
             {"status": "failed", "reason": "shared_profile_failed"},
         )
+        for client in ("hermes", "token_bar", "opencode"):
+            self.assertEqual(
+                report["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
 
     def test_malformed_credentials_and_duplicate_json_keys_are_refused(self):
         cases = [
@@ -652,6 +820,8 @@ class ReceiverTest(unittest.TestCase):
         self.make_pi({"opencode-go": {"type": "api_key", "key": "sk-old-a"}})
         self.make_gentle({"opencode-go": {"type": "api_key", "key": "sk-old-a"}})
         self.make_hermes("OPENCODE_GO_API_KEY=sk-old-a\n")
+        self.make_token_bar({"opencodeGoKey": "sk-old-a"})
+        self.make_opencode({"opencode-go": {"type": "api", "key": "sk-old-a"}})
         before = _tree_state(self.home)
         invalid_inputs = [
             b"",
@@ -787,6 +957,10 @@ class ReceiverTest(unittest.TestCase):
         auth = self.make_pi()
         self.make_gentle()
         self.make_hermes()
+        token_bar = self.make_token_bar({"opencodeGoKey": "sk-old-callable"})
+        opencode = self.make_opencode(
+            {"opencode-go": {"type": "api", "key": "sk-old-callable"}}
+        )
 
         with mock.patch.dict(
             os.environ, {"HOME": str(decoy), "USERPROFILE": str(decoy)}, clear=False
@@ -801,6 +975,13 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(
             self.read_json(auth)["opencode-go"],
             {"type": "api_key", "key": "sk-fabricated-callable"},
+        )
+        self.assertEqual(
+            self.read_json(token_bar), {"opencodeGoKey": "sk-fabricated-callable"}
+        )
+        self.assertEqual(
+            self.read_json(opencode)["opencode-go"],
+            {"type": "api", "key": "sk-fabricated-callable"},
         )
         self.assertEqual(_tree_state(decoy), decoy_before)
 
