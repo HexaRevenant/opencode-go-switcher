@@ -1,6 +1,6 @@
 """Fixed device inventory and safe SSH dispatch for OpenCode Go Switcher.
 
-The fleet is a closed set of five logical devices. Callers select a subset (or
+The fleet is a closed set of six logical devices. Callers select a subset (or
 all) by logical id or fixed address; arbitrary hosts are refused before any
 side effect. Remote updates reuse the trusted, self-contained ``receiver.py``
 over SSH stdin with strict host verification and fixed Python launchers. The
@@ -84,8 +84,16 @@ _DEVICES = (
     },
     {
         "id": "unnamed",
-        "label": "Unnamed machine",
+        "label": "Windows (.77)",
         "addresses": ("192.168.1.77",),
+        "platform": "windows",
+        "local_controller": False,
+        "identity_source": "assumption",
+    },
+    {
+        "id": "macbook-neo",
+        "label": "MacBook Neo",
+        "addresses": ("192.168.1.97",),
         "platform": "posix",
         "local_controller": False,
         "identity_source": "assumption",
@@ -148,7 +156,7 @@ class InvalidInput(ValueError):
 
 
 def list_devices():
-    """Return a fresh JSON-compatible list of the five fixed logical devices."""
+    """Return a fresh JSON-compatible list of the six fixed logical devices."""
     return [
         {
             "id": device["id"],
@@ -165,7 +173,7 @@ def list_devices():
 def normalize_selection(selection=None):
     """Return selected logical device ids in fixed fleet order, deduplicated.
 
-    ``None`` or ``"all"`` selects all five devices. A single logical id/address
+    ``None`` or ``"all"`` selects all six devices. A single logical id/address
     or an iterable of ids/addresses is accepted; unknown hosts, empty
     selections, and non-string entries raise ``InvalidInput``.
     """

@@ -40,14 +40,22 @@ DESCRIPTION = (
     "La aplicación enviará la clave elegida por SSH a los equipos "
     "seleccionados. Requiere confiar en cada destino."
 )
-ALL_IDS = ["hexatron", "windows", "mac-mini", "legion", "unnamed"]
+ALL_IDS = [
+    "hexatron",
+    "windows",
+    "mac-mini",
+    "legion",
+    "unnamed",
+    "macbook-neo",
+]
 TOKENS = {"A": "sk-fake-slot-A", "B": "sk-fake-slot-B"}
 INVENTORY = {
     "hexatron": ("Hexatron", ["192.168.1.31"]),
     "windows": ("Windows", ["192.168.1.42"]),
     "mac-mini": ("Mac mini", ["192.168.1.17"]),
     "legion": ("Legion", ["192.168.1.149"]),
-    "unnamed": ("Unnamed machine", ["192.168.1.77"]),
+    "unnamed": ("Windows (.77)", ["192.168.1.77"]),
+    "macbook-neo": ("MacBook Neo", ["192.168.1.97"]),
 }
 
 
@@ -241,6 +249,7 @@ entry = {
     "user": user,
     "kind": "dispatch" if stdin_data else "preflight",
     "host_key_alias": host_key_alias,
+    "remote_command": remote_command,
     "token_in_argv": bool(token) and any(token in arg for arg in args),
     "token_in_env": bool(token) and any(token in value for value in os.environ.values()),
 }
@@ -404,12 +413,27 @@ class AppTest(unittest.TestCase):
         self.show(app)
         self.assertEqual(app.window.get_title(), "OpenCode Go Switcher")
         self.assertEqual(list(app.device_checks), ALL_IDS)
-        self.assertEqual(len(app.device_checks), 5)
-        unnamed_label = app.device_checks["unnamed"].get_label()
-        self.assertIn("192.168.1.77", unnamed_label)
-        self.assertNotIn("192.168.1.60", unnamed_label)
+        self.assertEqual(len(app.device_checks), 6)
+        self.assertEqual(
+            app.device_checks["windows"].get_label(),
+            "Windows — 192.168.1.42",
+        )
+        self.assertEqual(
+            app.device_checks["unnamed"].get_label(),
+            "Windows (.77) — 192.168.1.77",
+        )
+        self.assertEqual(
+            app.device_checks["macbook-neo"].get_label(),
+            "MacBook Neo — 192.168.1.97",
+        )
+        self.assertNotIn("Unnamed machine", app.device_checks["unnamed"].get_label())
+        self.assertNotIn("192.168.1.60", app.device_checks["unnamed"].get_label())
         self.assertEqual(
             sum("192.168.1.77" in c.get_label() for c in app.device_checks.values()),
+            1,
+        )
+        self.assertEqual(
+            sum("192.168.1.97" in c.get_label() for c in app.device_checks.values()),
             1,
         )
         self.assertEqual(
@@ -449,7 +473,7 @@ class AppTest(unittest.TestCase):
             accessible = widget.get_accessible()
             self.assertIsNotNone(accessible)
             self.assertTrue(accessible.get_name())
-        self.assertEqual(len(app.username_entries), 5)
+        self.assertEqual(len(app.username_entries), 6)
         app.slot_radios["B"].set_active(True)
         drain_events()
         self.assertEqual(app.save_button.get_label(), "Save to slot B")
@@ -688,10 +712,8 @@ class AppTest(unittest.TestCase):
         texts = collect_label_texts(dialog)
         joined = "\n".join(texts)
         self.assertIn("slot A", joined)
-        self.assertIn("Hexatron", joined)
-        self.assertIn("192.168.1.31", joined)
-        self.assertIn("Windows", joined)
-        self.assertIn("192.168.1.42", joined)
+        self.assertIn("Hexatron — 192.168.1.31", joined)
+        self.assertIn("Windows — 192.168.1.42", joined)
         self.assertIn("alice", joined)
         self.assertNotIn("bob", joined)
         self.assertIn(DESCRIPTION, texts)
@@ -739,23 +761,35 @@ class AppTest(unittest.TestCase):
         self.assertTrue(app.select_all_check.get_active())
         self.assertTrue(all(check.get_active() for check in app.device_checks.values()))
         self.assertIn(
-            "Ready to apply slot A to 5 selected device(s)",
+            "Ready to apply slot A to 6 selected device(s)",
             app.apply_hint.get_text(),
         )
         app.username_entries["unnamed"].set_text("carol")
+        app.username_entries["macbook-neo"].set_text("dave")
         app.apply_button.clicked()
         drain_events()
         joined = "\n".join(collect_label_texts(app.confirm_dialog))
-        self.assertIn(
-            "Unnamed machine — 192.168.1.77", joined
-        )
+        self.assertIn("Selected targets (6):", joined)
+        for target in (
+            "Hexatron — 192.168.1.31",
+            "Windows — 192.168.1.42",
+            "Mac mini — 192.168.1.17",
+            "Legion — 192.168.1.149",
+            "Windows (.77) — 192.168.1.77",
+            "MacBook Neo — 192.168.1.97",
+        ):
+            self.assertIn(target, joined)
         self.assertNotIn("192.168.1.60", joined)
         self.assertIn("SSH username: carol", joined)
+        self.assertIn("SSH username: dave", joined)
         self.assertIn("local controller", joined)
         app.confirm_dialog.response(Gtk.ResponseType.OK)
         pump_until(self, lambda: not app.running, "full inventory dispatch")
         self.assertEqual(dispatch.calls[-1]["selection"], ALL_IDS)
-        self.assertEqual(dispatch.calls[-1]["usernames"], {"unnamed": "carol"})
+        self.assertEqual(
+            dispatch.calls[-1]["usernames"],
+            {"unnamed": "carol", "macbook-neo": "dave"},
+        )
 
         dispatch.report = make_report(
             "updated", [make_device("windows"), make_device("unnamed")]
@@ -774,7 +808,11 @@ class AppTest(unittest.TestCase):
         drain_events()
         joined = "\n".join(collect_label_texts(app.confirm_dialog))
         self.assertIn("slot B", joined)
+        self.assertIn("Windows — 192.168.1.42", joined)
+        self.assertIn("Windows (.77) — 192.168.1.77", joined)
+        self.assertNotIn("MacBook Neo", joined)
         self.assertNotIn("unused", joined)
+        self.assertNotIn("dave", joined)
         app.confirm_dialog.response(Gtk.ResponseType.OK)
         pump_until(self, lambda: not app.running, "subset dispatch")
         self.assertEqual(dispatch.calls[-1]["token"], TOKENS["B"])
@@ -879,7 +917,7 @@ class AppTest(unittest.TestCase):
             app.results_grid.get_child_at(column, 4).get_text()
             for column in range(5)
         ]
-        self.assertIn("Unnamed machine — 192.168.1.77", unnamed[0])
+        self.assertIn("Windows (.77) — 192.168.1.77", unnamed[0])
         self.assertNotIn("192.168.1.60", unnamed[0])
         self.assertEqual(unnamed[2], "Skipped — linked Pi profile missing")
         self.assertEqual(unnamed[4], "No profiles found")
@@ -1146,9 +1184,10 @@ class AppTest(unittest.TestCase):
         homes = {}
         for address, slug in (
             ("192.168.1.31", "hexatron"),
-            ("192.168.1.42", "windows"),
+            ("192.168.1.42", "windows-42"),
             ("192.168.1.17", "mac-mini"),
-            ("192.168.1.77", "unnamed"),
+            ("192.168.1.77", "windows-77"),
+            ("192.168.1.97", "macbook-neo"),
         ):
             home = base / "hosts" / slug
             home.mkdir(parents=True, exist_ok=True)
@@ -1202,7 +1241,11 @@ class AppTest(unittest.TestCase):
             return pi["opencode-go"]["key"], gentle["opencode-go"]["key"], hermes
 
         remote_homes = [Path(homes[a]) for a in (
-            "192.168.1.31", "192.168.1.42", "192.168.1.17", "192.168.1.77"
+            "192.168.1.31",
+            "192.168.1.42",
+            "192.168.1.17",
+            "192.168.1.77",
+            "192.168.1.97",
         )]
         for home in remote_homes + [local_home]:
             make_profiles(home, "old-key")
@@ -1214,6 +1257,73 @@ class AppTest(unittest.TestCase):
             local_home=str(local_home),
             local_addresses=("192.168.1.149",),
         )
+        expected_targets = (
+            "Hexatron — 192.168.1.31",
+            "Windows — 192.168.1.42",
+            "Mac mini — 192.168.1.17",
+            "Legion — 192.168.1.149",
+            "Windows (.77) — 192.168.1.77",
+            "MacBook Neo — 192.168.1.97",
+        )
+        expected_device_cells = [
+            "Hexatron — 192.168.1.31 — SSH at 192.168.1.31",
+            "Windows — 192.168.1.42 — SSH at 192.168.1.42",
+            "Mac mini — 192.168.1.17 — SSH at 192.168.1.17",
+            "Legion — 192.168.1.149 — local update",
+            "Windows (.77) — 192.168.1.77 — SSH at 192.168.1.77",
+            "MacBook Neo — 192.168.1.97 — SSH at 192.168.1.97",
+        ]
+        expected_remote = (
+            "192.168.1.31",
+            "192.168.1.42",
+            "192.168.1.17",
+            "192.168.1.77",
+            "192.168.1.97",
+        )
+
+        def assert_all_homes(token):
+            for home in remote_homes + [local_home]:
+                pi_key, gentle_key, hermes = key_for(home)
+                self.assertEqual(pi_key, token)
+                self.assertEqual(gentle_key, token)
+                self.assertIn(f"OPENCODE_GO_API_KEY={token}\n", hermes)
+                self.assertIn("OPENCODE_ZEN_API_KEY=keep-zen\n", hermes)
+
+        def load_entries():
+            return [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        def assert_ssh_batch(batch, destinations):
+            self.assertEqual(
+                [(e["destination"], e["kind"], e["host_key_alias"]) for e in batch],
+                [(address, "dispatch", None) for address in destinations],
+            )
+            for entry in batch:
+                command = entry["remote_command"]
+                if entry["destination"] in ("192.168.1.42", "192.168.1.77"):
+                    self.assertTrue(command.startswith('py -3 -B -I -c "'))
+                else:
+                    self.assertTrue(command.startswith("python3 -B -I -c '"))
+                self.assertFalse(entry["token_in_argv"] or entry["token_in_env"])
+                self.assertNotIn("192.168.1.60", entry["destination"])
+
+        def assert_six_updated(app):
+            self.assertEqual(
+                [
+                    app.results_grid.get_child_at(0, row).get_text()
+                    for row in range(1, 7)
+                ],
+                expected_device_cells,
+            )
+            for row in range(1, 7):
+                for column in range(1, 5):
+                    self.assertEqual(
+                        app.results_grid.get_child_at(column, row).get_text(),
+                        "Updated",
+                    )
+
         with mock.patch.dict(
             os.environ,
             {
@@ -1227,42 +1337,44 @@ class AppTest(unittest.TestCase):
             self.show(app)
             app.select_all_check.clicked()
             drain_events()
+            self.assertIn(
+                "Ready to apply slot A to 6 selected device(s)",
+                app.apply_hint.get_text(),
+            )
             app.apply_button.clicked()
             drain_events()
             dialog_text = "\n".join(collect_label_texts(app.confirm_dialog))
-            self.assertIn("Unnamed machine — 192.168.1.77", dialog_text)
+            self.assertIn("Selected targets (6):", dialog_text)
+            for target in expected_targets:
+                self.assertIn(target, dialog_text)
             self.assertNotIn("192.168.1.60", dialog_text)
             app.confirm_dialog.response(Gtk.ResponseType.OK)
-            pump_until(self, lambda: not app.running, "real fleet full dispatch")
+            pump_until(self, lambda: not app.running, "real fleet A full dispatch")
             self.assertIn("Complete", app.result_summary.get_text())
-            for row in range(1, 6):
-                for column in range(1, 5):
-                    self.assertEqual(
-                        app.results_grid.get_child_at(column, row).get_text(),
-                        "Updated",
-                    )
-            entries = [
-                json.loads(line)
-                for line in log_path.read_text(encoding="utf-8").splitlines()
-            ]
-            self.assertEqual(
-                [(e["destination"], e["kind"], e["host_key_alias"]) for e in entries],
-                [
-                    ("192.168.1.31", "dispatch", None),
-                    ("192.168.1.42", "dispatch", None),
-                    ("192.168.1.17", "dispatch", None),
-                    ("192.168.1.77", "dispatch", None),
-                ],
-            )
-            self.assertFalse(any(e["token_in_argv"] or e["token_in_env"] for e in entries))
-            for home in remote_homes + [local_home]:
-                pi_key, gentle_key, hermes = key_for(home)
-                self.assertEqual(pi_key, TOKENS["A"])
-                self.assertEqual(gentle_key, TOKENS["A"])
-                self.assertIn(f"OPENCODE_GO_API_KEY={TOKENS['A']}\n", hermes)
-                self.assertIn("OPENCODE_ZEN_API_KEY=keep-zen\n", hermes)
+            assert_six_updated(app)
+            entries = load_entries()
+            self.assertEqual(len(entries), 5)
+            assert_ssh_batch(entries, expected_remote)
+            assert_all_homes(TOKENS["A"])
 
             app.slot_radios["B"].set_active(True)
+            drain_events()
+            app.apply_button.clicked()
+            drain_events()
+            dialog_text = "\n".join(collect_label_texts(app.confirm_dialog))
+            self.assertIn("slot B", dialog_text)
+            for target in expected_targets:
+                self.assertIn(target, dialog_text)
+            app.confirm_dialog.response(Gtk.ResponseType.OK)
+            pump_until(self, lambda: not app.running, "real fleet B full dispatch")
+            self.assertIn("Complete", app.result_summary.get_text())
+            assert_six_updated(app)
+            entries = load_entries()
+            self.assertEqual(len(entries), 10)
+            assert_ssh_batch(entries[5:], expected_remote)
+            assert_all_homes(TOKENS["B"])
+
+            app.slot_radios["A"].set_active(True)
             app.select_all_check.clicked()
             drain_events()
             app.device_checks["windows"].set_active(True)
@@ -1270,26 +1382,31 @@ class AppTest(unittest.TestCase):
             drain_events()
             app.apply_button.clicked()
             drain_events()
-            self.assertIn(
-                "slot B", "\n".join(collect_label_texts(app.confirm_dialog))
-            )
+            joined = "\n".join(collect_label_texts(app.confirm_dialog))
+            self.assertIn("slot A", joined)
+            self.assertIn("Windows — 192.168.1.42", joined)
+            self.assertNotIn("Windows (.77)", joined)
+            self.assertNotIn("MacBook Neo", joined)
             app.confirm_dialog.response(Gtk.ResponseType.OK)
             pump_until(self, lambda: not app.running, "real fleet subset dispatch")
             self.assertIn("Complete", app.result_summary.get_text())
             for home in (Path(homes["192.168.1.42"]), local_home):
                 pi_key, gentle_key, hermes = key_for(home)
+                self.assertEqual(pi_key, TOKENS["A"])
+                self.assertEqual(gentle_key, TOKENS["A"])
+                self.assertIn(f"OPENCODE_GO_API_KEY={TOKENS['A']}\n", hermes)
+            for address in (
+                "192.168.1.31",
+                "192.168.1.17",
+                "192.168.1.77",
+                "192.168.1.97",
+            ):
+                pi_key, gentle_key, hermes = key_for(Path(homes[address]))
                 self.assertEqual(pi_key, TOKENS["B"])
                 self.assertEqual(gentle_key, TOKENS["B"])
                 self.assertIn(f"OPENCODE_GO_API_KEY={TOKENS['B']}\n", hermes)
-            pi_key, gentle_key, hermes = key_for(Path(homes["192.168.1.31"]))
-            self.assertEqual(pi_key, TOKENS["A"])
-            self.assertEqual(gentle_key, TOKENS["A"])
-            self.assertIn(f"OPENCODE_GO_API_KEY={TOKENS['A']}\n", hermes)
-            entries = [
-                json.loads(line)
-                for line in log_path.read_text(encoding="utf-8").splitlines()
-            ]
-            self.assertEqual(len(entries), 5)
+            entries = load_entries()
+            self.assertEqual(len(entries), 11)
             self.assertEqual(entries[-1]["destination"], "192.168.1.42")
             log_text = log_path.read_text(encoding="utf-8")
             self.assertNotIn(TOKENS["A"], log_text)

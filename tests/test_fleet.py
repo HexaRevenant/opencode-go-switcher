@@ -26,7 +26,14 @@ FLEET = ROOT / "fleet.py"
 RECEIVER = ROOT / "receiver.py"
 SCHEMA = "opencode-go-switcher.fleet.v1"
 CLIENTS = ("pi", "gentle_shell", "hermes")
-ALL_IDS = ("hexatron", "windows", "mac-mini", "legion", "unnamed")
+ALL_IDS = (
+    "hexatron",
+    "windows",
+    "mac-mini",
+    "legion",
+    "unnamed",
+    "macbook-neo",
+)
 
 FAKE_SSH = r'''#!__PYTHON__
 import base64
@@ -145,6 +152,7 @@ class FleetTest(unittest.TestCase):
             ("192.168.1.17", "mac-mini"),
             ("192.168.1.149", "legion-remote"),
             ("192.168.1.77", "unnamed"),
+            ("192.168.1.97", "macbook-neo"),
         ):
             home = self.base / "hosts" / slug
             home.mkdir(parents=True, exist_ok=True)
@@ -337,7 +345,7 @@ class FleetTest(unittest.TestCase):
 
     # -- fixed inventory and selection ----------------------------------
 
-    def test_inventory_lists_five_fixed_logical_devices_as_assumptions(self):
+    def test_inventory_lists_six_fixed_logical_devices_as_assumptions(self):
         fleet = self.load_fleet()
         self.assertEqual(
             fleet.list_devices(),
@@ -376,8 +384,16 @@ class FleetTest(unittest.TestCase):
                 },
                 {
                     "id": "unnamed",
-                    "label": "Unnamed machine",
+                    "label": "Windows (.77)",
                     "addresses": ["192.168.1.77"],
+                    "platform": "windows",
+                    "local_controller": False,
+                    "identity_source": "assumption",
+                },
+                {
+                    "id": "macbook-neo",
+                    "label": "MacBook Neo",
+                    "addresses": ["192.168.1.97"],
                     "platform": "posix",
                     "local_controller": False,
                     "identity_source": "assumption",
@@ -385,6 +401,7 @@ class FleetTest(unittest.TestCase):
             ],
         )
         devices = fleet.list_devices()
+        self.assertNotIn("192.168.1.60", json.dumps(devices))
         devices[0]["addresses"].append("10.0.0.1")
         devices[0]["label"] = "tampered"
         self.assertEqual(fleet.list_devices()[0]["addresses"], ["192.168.1.31"])
@@ -406,12 +423,18 @@ class FleetTest(unittest.TestCase):
                     "unnamed",
                     "windows",
                     "192.168.1.42",
+                    "192.168.1.97",
+                    "macbook-neo",
                 ]
             ),
-            ("windows", "unnamed"),
+            ("windows", "unnamed", "macbook-neo"),
         )
         self.assertEqual(
             fleet.normalize_selection("192.168.1.17"), ("mac-mini",)
+        )
+        self.assertEqual(fleet.normalize_selection("192.168.1.77"), ("unnamed",))
+        self.assertEqual(
+            fleet.normalize_selection("192.168.1.97"), ("macbook-neo",)
         )
 
     def test_selection_rejects_unknown_hosts_empty_and_duplicate_override_conflicts(self):
@@ -517,7 +540,7 @@ class FleetTest(unittest.TestCase):
 
     # -- dispatch happy path and isolation ------------------------------
 
-    def test_dispatch_default_selection_updates_all_five_devices_safely(self):
+    def test_dispatch_default_selection_updates_all_six_devices_safely(self):
         fleet = self.load_fleet()
         token = "sk-fabricated-new-B"
         self.make_profiles(self.local_home, old="sk-fabricated-legion-old")
@@ -527,6 +550,7 @@ class FleetTest(unittest.TestCase):
             "192.168.1.42",
             "192.168.1.17",
             "192.168.1.77",
+            "192.168.1.97",
         ):
             self.make_profiles(self.hosts[address])
         untouched_before = self.tree_snapshot(self.hosts["192.168.1.149"])
@@ -538,6 +562,8 @@ class FleetTest(unittest.TestCase):
                 "hexatron": "alice",
                 "192.168.1.31": "alice",
                 "192.168.1.42": "bob",
+                "192.168.1.77": "carol",
+                "macbook-neo": "dave",
             },
             local_home=self.local_home,
             local_addresses=("192.168.1.149",),
@@ -547,6 +573,7 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(report["result"], "updated")
         self.assertEqual(report["exit_code"], 0)
         self.assertTrue(report["ok"])
+        self.assertEqual(len(report["devices"]), 6)
         self.assertEqual(
             [d["id"] for d in report["devices"]],
             list(ALL_IDS),
@@ -562,7 +589,11 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual(
                     client, {"status": "updated", "reason": "updated"}
                 )
+        self.assertEqual(report["devices"][4]["label"], "Windows (.77)")
         self.assertEqual(report["devices"][4]["address"], "192.168.1.77")
+        self.assertEqual(report["devices"][5]["id"], "macbook-neo")
+        self.assertEqual(report["devices"][5]["label"], "MacBook Neo")
+        self.assertEqual(report["devices"][5]["address"], "192.168.1.97")
         self.assertEqual(
             self.read_pi_key(self.local_home)["opencode-go"],
             {"type": "api_key", "key": token},
@@ -581,6 +612,7 @@ class FleetTest(unittest.TestCase):
             "192.168.1.42",
             "192.168.1.17",
             "192.168.1.77",
+            "192.168.1.97",
         ):
             home = self.hosts[address]
             self.assertEqual(
@@ -610,7 +642,7 @@ class FleetTest(unittest.TestCase):
         calls = self.ssh_calls()
         self.assertEqual(
             [call["kind"] for call in calls],
-            ["dispatch", "dispatch", "dispatch", "dispatch"],
+            ["dispatch"] * 5,
         )
         self.assertEqual(
             [call["destination"] for call in calls],
@@ -619,12 +651,13 @@ class FleetTest(unittest.TestCase):
                 "192.168.1.42",
                 "192.168.1.17",
                 "192.168.1.77",
+                "192.168.1.97",
             ],
         )
-        self.assertEqual(calls[0]["user"], "alice")
-        self.assertEqual(calls[1]["user"], "bob")
-        self.assertIsNone(calls[2]["user"])
-        self.assertIsNone(calls[3]["user"])
+        self.assertEqual(
+            [call["user"] for call in calls],
+            ["alice", "bob", None, "carol", "dave"],
+        )
         for call in calls:
             self.assertIn("-T", call["options"])
             for option in (
@@ -648,20 +681,163 @@ class FleetTest(unittest.TestCase):
             self.assertEqual(sep, b"\n")
             self.assertEqual(first_line, token.encode("ascii"))
             self.assertEqual(source, RECEIVER.read_bytes())
-        posix = [calls[0]["remote_command"], calls[2]["remote_command"]]
+        posix = [
+            calls[0]["remote_command"],
+            calls[2]["remote_command"],
+            calls[4]["remote_command"],
+        ]
         for command in posix:
             self.assertTrue(command.startswith("python3 -B -I -c '"))
             self.assertNotIn(token, command)
-        windows = calls[1]["remote_command"]
-        self.assertTrue(windows.startswith('py -3 -B -I -c "'))
-        self.assertNotIn(token, windows)
+        windows = [calls[1]["remote_command"], calls[3]["remote_command"]]
+        for command in windows:
+            self.assertTrue(command.startswith('py -3 -B -I -c "'))
+            self.assertNotIn(token, command)
+        self.assertEqual(len(set(posix)), 1)
+        self.assertEqual(len(set(windows)), 1)
+        self.assertNotEqual(posix[0], windows[0])
+
+    def test_windows_77_and_macbook_neo_97_select_individually_and_together(self):
+        fleet = self.load_fleet()
+        token_77 = "sk-fabricated-77"
+        token_97 = "sk-fabricated-97"
+        token_both = "sk-fabricated-both"
+        homes = {
+            "192.168.1.31": self.hosts["192.168.1.31"],
+            "192.168.1.42": self.hosts["192.168.1.42"],
+            "192.168.1.17": self.hosts["192.168.1.17"],
+            "192.168.1.149": self.hosts["192.168.1.149"],
+            "192.168.1.77": self.hosts["192.168.1.77"],
+            "192.168.1.97": self.hosts["192.168.1.97"],
+        }
+        for home in list(homes.values()) + [self.local_home]:
+            self.make_profiles(home, old="sk-fabricated-other")
+        other_before = {
+            key: self.tree_snapshot(homes[key])
+            for key in (
+                "192.168.1.31",
+                "192.168.1.42",
+                "192.168.1.17",
+                "192.168.1.149",
+            )
+        }
+        other_before["local"] = self.tree_snapshot(self.local_home)
+
+        def assert_clients(home, token):
+            self.assertEqual(
+                self.read_pi_key(home)["opencode-go"]["key"], token
+            )
+            self.assertEqual(
+                self.read_gentle_key(home)["opencode-go"]["key"], token
+            )
+            self.assertIn(
+                f"OPENCODE_GO_API_KEY={token}\n", self.read_hermes_env(home)
+            )
+
+        def assert_other_devices_untouched():
+            for key, snapshot in other_before.items():
+                path = self.local_home if key == "local" else homes[key]
+                self.assertEqual(self.tree_snapshot(path), snapshot)
+
+        report, out, err = self.call_dispatch(
+            fleet,
+            token_77,
+            selection=["192.168.1.77"],
+            usernames={"unnamed": "carol"},
+            local_home=self.local_home,
+            local_addresses=("192.168.1.149",),
+        )
+        self.assert_report_shape(report)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(len(report["devices"]), 1)
+        device = report["devices"][0]
+        self.assertEqual(device["id"], "unnamed")
+        self.assertEqual(device["label"], "Windows (.77)")
+        self.assertEqual(device["address"], "192.168.1.77")
+        for client in device["clients"].values():
+            self.assertEqual(client, {"status": "updated", "reason": "updated"})
+        assert_clients(homes["192.168.1.77"], token_77)
+        assert_other_devices_untouched()
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["destination"], "192.168.1.77")
+        self.assertEqual(calls[0]["user"], "carol")
+        self.assertTrue(
+            calls[0]["remote_command"].startswith('py -3 -B -I -c "')
+        )
+
+        report, out, err = self.call_dispatch(
+            fleet,
+            token_97,
+            selection=["192.168.1.97"],
+            usernames={"macbook-neo": "dave"},
+            local_home=self.local_home,
+            local_addresses=("192.168.1.149",),
+        )
+        self.assert_report_shape(report)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(len(report["devices"]), 1)
+        device = report["devices"][0]
+        self.assertEqual(device["id"], "macbook-neo")
+        self.assertEqual(device["label"], "MacBook Neo")
+        self.assertEqual(device["address"], "192.168.1.97")
+        for client in device["clients"].values():
+            self.assertEqual(client, {"status": "updated", "reason": "updated"})
+        assert_clients(homes["192.168.1.97"], token_97)
         self.assertEqual(
-            calls[0]["remote_command"], calls[2]["remote_command"]
+            self.read_pi_key(homes["192.168.1.77"])["opencode-go"]["key"],
+            token_77,
+        )
+        assert_other_devices_untouched()
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["destination"], "192.168.1.97")
+        self.assertEqual(calls[1]["user"], "dave")
+        self.assertTrue(
+            calls[1]["remote_command"].startswith("python3 -B -I -c '")
+        )
+
+        report, out, err = self.call_dispatch(
+            fleet,
+            token_both,
+            selection=["192.168.1.77", "macbook-neo"],
+            usernames={"unnamed": "carol", "macbook-neo": "dave"},
+            local_home=self.local_home,
+            local_addresses=("192.168.1.149",),
+        )
+        self.assert_report_shape(report)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(
+            [d["id"] for d in report["devices"]],
+            ["unnamed", "macbook-neo"],
         )
         self.assertEqual(
-            calls[3]["remote_command"], calls[2]["remote_command"]
+            [d["address"] for d in report["devices"]],
+            ["192.168.1.77", "192.168.1.97"],
         )
-        self.assertEqual(calls[3]["options"], calls[2]["options"])
+        assert_clients(homes["192.168.1.77"], token_both)
+        assert_clients(homes["192.168.1.97"], token_both)
+        assert_other_devices_untouched()
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(
+            [(c["destination"], c["user"]) for c in calls[2:]],
+            [("192.168.1.77", "carol"), ("192.168.1.97", "dave")],
+        )
+        self.assertTrue(
+            calls[2]["remote_command"].startswith('py -3 -B -I -c "')
+        )
+        self.assertTrue(
+            calls[3]["remote_command"].startswith("python3 -B -I -c '")
+        )
+        for call in calls:
+            self.assertEqual(call["kind"], "dispatch")
+            self.assertIsNone(call["host_key_alias"])
+            self.assertFalse(any("HostKeyAlias" in arg for arg in call["args"]))
+            self.assertNotIn("192.168.1.60", call["args"])
 
     def test_subset_toggle_and_duplicate_selection_dispatch_once(self):
         fleet = self.load_fleet()
@@ -821,6 +997,7 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(len(report["devices"]), 1)
         device = report["devices"][0]
         self.assertEqual(device["id"], "unnamed")
+        self.assertEqual(device["label"], "Windows (.77)")
         self.assertEqual(device["address"], "192.168.1.77")
         self.assertEqual(device["transport"], "ssh")
         self.assertEqual(device["result"], "updated")
@@ -840,6 +1017,8 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(call["destination"], "192.168.1.77")
         self.assertEqual(call["kind"], "dispatch")
         self.assertEqual(call["user"], "carol")
+        self.assertTrue(call["remote_command"].startswith('py -3 -B -I -c "'))
+        self.assertNotIn(token, call["remote_command"])
         self.assertIsNone(call["host_key_alias"])
         self.assertFalse(any("HostKeyAlias" in arg for arg in call["args"]))
         self.assertIn("-T", call["options"])
