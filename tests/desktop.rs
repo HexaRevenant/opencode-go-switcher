@@ -1030,6 +1030,42 @@ fn selection_change_or_keyring_reload_clears_pending_token_before_update() {
 }
 
 #[test]
+fn update_without_selection_rejects_and_clears_masked_token_without_writes_or_dispatch() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::with_accounts(&[("u-1", "First", "sk-fake-first")]);
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(!app.update_button.is_sensitive());
+
+        let draft = "sk-fake-unselected-draft";
+        app.token_entry.set_text(draft);
+        drain_events();
+        assert_eq!(app.token_entry.text().as_str(), draft);
+        app.update_button.clicked();
+        drain_events();
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert!(app
+            .feedback_label
+            .text()
+            .contains("Select a saved account first."));
+        assert!(store.update_attempts().is_empty());
+        assert_eq!(store.total_write_attempts(), 0);
+        assert_eq!(
+            store.account_entry("u-1"),
+            Some(("First".to_string(), "sk-fake-first".to_string()))
+        );
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert!(dispatch.calls().is_empty());
+        assert!(!window_labels_text(&app).contains(draft));
+    });
+}
+
+#[test]
 fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {

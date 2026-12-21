@@ -1628,6 +1628,7 @@ fn on_update_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         })
     };
     let Some((slot, name, stored, cached_token)) = selected else {
+        widgets.token_entry.set_text("");
         widgets
             .feedback_label
             .set_text("Select a saved account first.");
@@ -1635,6 +1636,7 @@ fn on_update_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         return;
     };
     if !stored {
+        widgets.token_entry.set_text("");
         widgets
             .feedback_label
             .set_text("Select a saved account with a token before updating it.");
