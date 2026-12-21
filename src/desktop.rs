@@ -38,7 +38,11 @@ const DUPLICATE_NAME_RULE: &str =
     "That name is already used by another account. Choose a unique name.";
 const HEADERS: [&str; 5] = ["Device", "Pi", "Gentle Shell", "Hermes", "Device result"];
 const EMPTY_ACCOUNTS_PROMPT: &str =
-    "No saved accounts yet. Enter an account name and token above, then click Add account.";
+    "No saved accounts yet. Use the Add account form above: enter a name and token, then click Add account.";
+const ADD_MISSING_NAME_PROMPT: &str = "Enter a name for the new account.";
+const ADD_MISSING_TOKEN_PROMPT: &str = "Enter the OpenCode Go token for the new account.";
+const ADD_MISSING_BOTH_PROMPT: &str = "Enter a name and token for the new account.";
+const UPDATE_BLOCKED_BY_ADD_FORM: &str = "Update selected token is disabled while New account name has text. Click Add account to create the new account, or clear New account name to update the selected account.";
 
 pub trait Dispatcher: Send + Sync {
     fn dispatch(
@@ -102,6 +106,7 @@ struct Widgets {
     account_name_labels: Rc<RefCell<BTreeMap<String, gtk::Label>>>,
     new_name_entry: gtk::Entry,
     token_entry: gtk::Entry,
+    add_form_message: gtk::Label,
     add_button: gtk::Button,
     update_button: gtk::Button,
     rename_entry: gtk::Entry,
@@ -187,6 +192,7 @@ pub struct SwitcherApp {
     pub account_scroller: gtk::ScrolledWindow,
     pub new_name_entry: gtk::Entry,
     pub token_entry: gtk::Entry,
+    pub add_form_message: gtk::Label,
     pub add_button: gtk::Button,
     pub update_button: gtk::Button,
     pub rename_entry: gtk::Entry,
@@ -376,6 +382,50 @@ fn build_widgets() -> Widgets {
     content.pack_start(&left_column, false, false, 0);
     content.pack_start(&right_column, true, true, 0);
 
+    let add_frame = gtk::Frame::new(Some("Add account"));
+    let add_box = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    add_box.set_border_width(6);
+    add_frame.add(&add_box);
+
+    let new_name_label = label("New account name");
+    let new_name_entry = gtk::Entry::new();
+    new_name_entry.set_width_chars(18);
+    new_name_entry.set_hexpand(true);
+    accessible(&new_name_entry, "New account name");
+    new_name_label.set_mnemonic_widget(Some(&new_name_entry));
+    add_box.pack_start(&new_name_label, false, false, 0);
+    add_box.pack_start(&new_name_entry, false, false, 0);
+
+    let token_label = label("OpenCode Go token (masked)");
+    let token_entry = gtk::Entry::new();
+    token_entry.set_visibility(false);
+    token_entry.set_input_purpose(gtk::InputPurpose::Password);
+    token_entry.set_width_chars(22);
+    token_entry.set_hexpand(true);
+    accessible(
+        &token_entry,
+        "OpenCode Go token (masked) for new account or selected account token update",
+    );
+    token_label.set_mnemonic_widget(Some(&token_entry));
+    add_box.pack_start(&token_label, false, false, 0);
+    add_box.pack_start(&token_entry, false, false, 0);
+
+    let add_form_message = label("");
+    accessible(&add_form_message, "Add account guidance");
+    add_box.pack_start(&add_form_message, false, false, 0);
+
+    let add_button = gtk::Button::with_label("Add account");
+    accessible(&add_button, "Add account with new name and token");
+    add_button.style_context().add_class("suggested-action");
+    add_box.pack_start(&add_button, false, false, 0);
+    add_box.pack_start(
+        &label("Adding saves only to the keyring; it never contacts a device and does not select the new account."),
+        false,
+        false,
+        0,
+    );
+    left_column.pack_start(&add_frame, false, false, 0);
+
     let account_frame = gtk::Frame::new(Some("Saved accounts (keyring)"));
     let account_box = gtk::Box::new(gtk::Orientation::Vertical, 5);
     account_box.set_border_width(6);
@@ -402,41 +452,21 @@ fn build_widgets() -> Widgets {
     account_scroller.add(&account_list);
     account_box.pack_start(&account_scroller, false, false, 0);
 
-    let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let new_name_entry = gtk::Entry::new();
-    new_name_entry.set_placeholder_text(Some("New account name"));
-    new_name_entry.set_width_chars(18);
-    new_name_entry.set_hexpand(true);
-    accessible(&new_name_entry, "New account name");
-    let add_button = gtk::Button::with_label("Add account");
-    accessible(&add_button, "Add account with new name and token");
-    add_row.pack_start(&new_name_entry, true, true, 0);
-    add_row.pack_start(&add_button, false, false, 0);
-    account_box.pack_start(&add_row, false, false, 0);
-
-    let token_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let token_entry = gtk::Entry::new();
-    token_entry.set_visibility(false);
-    token_entry.set_input_purpose(gtk::InputPurpose::Password);
-    token_entry.set_placeholder_text(Some("OpenCode Go token (masked)"));
-    token_entry.set_width_chars(22);
-    token_entry.set_hexpand(true);
-    accessible(
-        &token_entry,
-        "OpenCode Go token (masked) for new or selected account",
+    account_box.pack_start(
+        &gtk::Separator::new(gtk::Orientation::Horizontal),
+        false,
+        false,
+        0,
     );
-    let update_button = gtk::Button::with_label("Update selected token");
-    accessible(&update_button, "Update token for selected account");
-    token_row.pack_start(&token_entry, true, true, 0);
-    token_row.pack_start(&update_button, false, false, 0);
-    account_box.pack_start(&token_row, false, false, 0);
+    account_box.pack_start(&label("Selected account actions"), false, false, 0);
 
+    let rename_label = label("Selected account name");
     let rename_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let rename_entry = gtk::Entry::new();
-    rename_entry.set_placeholder_text(Some("Selected account name"));
     rename_entry.set_width_chars(18);
     rename_entry.set_hexpand(true);
     accessible(&rename_entry, "New name for selected account");
+    rename_label.set_mnemonic_widget(Some(&rename_entry));
     let rename_button = gtk::Button::with_label("Rename selected");
     accessible(
         &rename_button,
@@ -444,7 +474,20 @@ fn build_widgets() -> Widgets {
     );
     rename_row.pack_start(&rename_entry, true, true, 0);
     rename_row.pack_start(&rename_button, false, false, 0);
+    account_box.pack_start(&rename_label, false, false, 0);
     account_box.pack_start(&rename_row, false, false, 0);
+
+    account_box.pack_start(
+        &label("Update selected token uses the OpenCode Go token field above and requires New account name to be empty."),
+        false,
+        false,
+        0,
+    );
+    let update_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let update_button = gtk::Button::with_label("Update selected token");
+    accessible(&update_button, "Update token for selected account");
+    update_row.pack_start(&update_button, false, false, 0);
+    account_box.pack_start(&update_row, false, false, 0);
 
     account_box.pack_start(
         &label("Adding, renaming, or updating stores keyring data only; nothing is applied to any device."),
@@ -559,6 +602,7 @@ fn build_widgets() -> Widgets {
         account_name_labels: Rc::new(RefCell::new(BTreeMap::new())),
         new_name_entry,
         token_entry,
+        add_form_message,
         add_button,
         update_button,
         rename_entry,
@@ -604,6 +648,7 @@ impl SwitcherApp {
             account_empty_label: widgets.account_empty_label.clone(),
             new_name_entry: widgets.new_name_entry.clone(),
             token_entry: widgets.token_entry.clone(),
+            add_form_message: widgets.add_form_message.clone(),
             add_button: widgets.add_button.clone(),
             update_button: widgets.update_button.clone(),
             rename_entry: widgets.rename_entry.clone(),
@@ -630,7 +675,7 @@ impl SwitcherApp {
         self.window.show_all();
         sync_keyring_visibility_from_state(&self.shared, &Widgets::from_app(self));
         update_controls(&Widgets::from_app(self), &self.shared);
-        self.token_entry.grab_focus();
+        self.new_name_entry.grab_focus();
     }
 
     pub fn running(&self) -> bool {
@@ -711,6 +756,7 @@ impl Widgets {
             account_name_labels: app.account_name_labels.clone(),
             new_name_entry: app.new_name_entry.clone(),
             token_entry: app.token_entry.clone(),
+            add_form_message: app.add_form_message.clone(),
             add_button: app.add_button.clone(),
             update_button: app.update_button.clone(),
             rename_entry: app.rename_entry.clone(),
@@ -749,6 +795,24 @@ fn connect_signals(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         let bound_shared = Rc::clone(shared);
         widgets.update_button.connect_clicked(move |_| {
             on_update_clicked(&bound_widgets, &bound_shared);
+        });
+    }
+    {
+        let bound_widgets = widgets.clone();
+        let bound_shared = Rc::clone(shared);
+        widgets.new_name_entry.connect_changed(move |_| {
+            if !bound_widgets.add_form_message.text().is_empty() {
+                bound_widgets.add_form_message.set_text("");
+            }
+            update_controls(&bound_widgets, &bound_shared);
+        });
+    }
+    {
+        let bound_widgets = widgets.clone();
+        widgets.token_entry.connect_changed(move |_| {
+            if !bound_widgets.add_form_message.text().is_empty() {
+                bound_widgets.add_form_message.set_text("");
+            }
         });
     }
     {
@@ -1050,13 +1114,14 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         .count();
     let editable = !running;
     let keyring_ok = !keyring_failed;
+    let add_form_active = !widgets.new_name_entry.text().is_empty();
     widgets.new_name_entry.set_sensitive(editable && keyring_ok);
     widgets.token_entry.set_sensitive(editable && keyring_ok);
     widgets.rename_entry.set_sensitive(editable && keyring_ok);
     widgets.add_button.set_sensitive(editable && keyring_ok);
     widgets
         .update_button
-        .set_sensitive(editable && keyring_ok && selected_stored);
+        .set_sensitive(editable && keyring_ok && selected_stored && !add_form_active);
     widgets
         .rename_button
         .set_sensitive(editable && keyring_ok && selected_stored);
@@ -1181,6 +1246,8 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         state.keyring_failed = false;
         state.revision = state.revision.wrapping_add(1);
     }
+    widgets.token_entry.set_text("");
+    widgets.add_form_message.set_text("");
     clear_results(widgets, shared);
     let result = {
         let mut state = shared.borrow_mut();
@@ -1387,6 +1454,8 @@ fn on_account_selected(widgets: &Widgets, shared: &Rc<RefCell<State>>, row: &gtk
         }
     };
     if changed {
+        widgets.token_entry.set_text("");
+        widgets.add_form_message.set_text("");
         widgets.feedback_label.set_text("");
         clear_results(widgets, shared);
         update_controls(widgets, shared);
@@ -1450,24 +1519,56 @@ fn on_username_changed(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
 }
 
 fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
-    let (running, keyring_failed) = {
+    let (running, keyring_failed, has_selection) = {
         let state = shared.borrow();
-        (state.running, state.keyring_failed)
+        (
+            state.running,
+            state.keyring_failed,
+            state.selected_account().is_some(),
+        )
     };
     if running || keyring_failed {
         return;
     }
+    let name_text = widgets.new_name_entry.text().to_string();
     let token = Zeroizing::new(widgets.token_entry.text().to_string());
+    if !has_selection {
+        if name_text.trim().is_empty() {
+            widgets.add_form_message.set_text(if token.is_empty() {
+                ADD_MISSING_BOTH_PROMPT
+            } else {
+                ADD_MISSING_NAME_PROMPT
+            });
+            widgets.new_name_entry.grab_focus();
+            return;
+        }
+        if token.is_empty() {
+            if normalize_account_name(&name_text).is_err() {
+                widgets.token_entry.set_text("");
+                widgets.feedback_label.set_text(NAME_RULE);
+                widgets.add_form_message.set_text(NAME_RULE);
+                widgets.new_name_entry.grab_focus();
+                return;
+            }
+            widgets.add_form_message.set_text(ADD_MISSING_TOKEN_PROMPT);
+            widgets.token_entry.grab_focus();
+            return;
+        }
+    }
     widgets.token_entry.set_text("");
-    let name = match normalize_account_name(&widgets.new_name_entry.text()) {
+    let name = match normalize_account_name(&name_text) {
         Ok(name) => name,
         Err(_) => {
             widgets.feedback_label.set_text(NAME_RULE);
+            widgets.add_form_message.set_text(NAME_RULE);
+            widgets.new_name_entry.grab_focus();
             return;
         }
     };
     if !receiver::valid_token(token.as_str()) {
         widgets.feedback_label.set_text(TOKEN_RULE);
+        widgets.add_form_message.set_text(TOKEN_RULE);
+        widgets.token_entry.grab_focus();
         return;
     }
     let duplicate = shared
@@ -1477,6 +1578,8 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         .any(|account| account.name.trim().to_lowercase() == name.trim().to_lowercase());
     if duplicate {
         widgets.feedback_label.set_text(DUPLICATE_NAME_RULE);
+        widgets.add_form_message.set_text(DUPLICATE_NAME_RULE);
+        widgets.new_name_entry.grab_focus();
         return;
     }
     let result = {
@@ -1499,6 +1602,7 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         Ok(_slot) => {
             reload_after_change(widgets, shared, None);
             widgets.new_name_entry.set_text("");
+            widgets.add_form_message.set_text("");
             widgets.feedback_label.set_text(&format!(
                 "Account \"{}\" saved in the keyring. It has not been applied to any device.",
                 name
@@ -1516,7 +1620,6 @@ fn on_update_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         return;
     }
     let token = Zeroizing::new(widgets.token_entry.text().to_string());
-    widgets.token_entry.set_text("");
     let selected = {
         let state = shared.borrow();
         state.selected_account().map(|a| {
@@ -1539,9 +1642,19 @@ fn on_update_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         return;
     }
     if !receiver::valid_token(token.as_str()) {
+        widgets.token_entry.set_text("");
         widgets.feedback_label.set_text(TOKEN_RULE);
+        widgets.add_form_message.set_text(TOKEN_RULE);
+        widgets.token_entry.grab_focus();
         return;
     }
+    if !widgets.new_name_entry.text().is_empty() {
+        widgets
+            .add_form_message
+            .set_text(UPDATE_BLOCKED_BY_ADD_FORM);
+        return;
+    }
+    widgets.token_entry.set_text("");
     let result = {
         let mut state = shared.borrow_mut();
         let expected = cached_token.as_ref().map(|value| value.as_str());
@@ -1575,6 +1688,7 @@ fn on_update_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
                 }
                 state.revision = state.revision.wrapping_add(1);
             }
+            widgets.add_form_message.set_text("");
             widgets.feedback_label.set_text(&format!(
                 "Token updated for account \"{}\" in the keyring. It has not been applied to any device.",
                 name

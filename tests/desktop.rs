@@ -590,6 +590,20 @@ fn window_text(app: &SwitcherApp) -> String {
     window_texts(app).join("\n")
 }
 
+fn window_labels_text(app: &SwitcherApp) -> String {
+    let mut texts = Vec::new();
+    collect_label_texts(app.window.upcast_ref::<gtk::Widget>(), &mut texts);
+    if let Some(title) = app.window.title() {
+        texts.push(title.to_string());
+    }
+    texts.push(app.feedback_label.text().to_string());
+    texts.push(app.apply_hint.text().to_string());
+    if let Some(dialog) = app.confirm_dialog() {
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+    }
+    texts.join("\n")
+}
+
 fn client(status: Status, reason: Reason) -> ClientReport {
     ClientReport { status, reason }
 }
@@ -766,6 +780,252 @@ fn initial_window_shows_six_devices_empty_account_prompt_and_no_online_claims() 
         app.apply_button.clicked();
         drain_events();
         assert!(app.confirm_dialog().is_none());
+    });
+}
+
+#[test]
+fn add_form_keeps_labels_focuses_name_first_and_completes_token_first_without_repasting() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        let text = window_text(&app);
+        assert!(text.contains("New account name"));
+        assert!(text.contains("OpenCode Go token (masked)"));
+        assert!(text.contains("Add account form above"));
+        assert_eq!(
+            app.window.focused_widget().as_ref(),
+            Some(app.new_name_entry.upcast_ref::<gtk::Widget>())
+        );
+
+        let form_parent = app.new_name_entry.parent().expect("add form container");
+        assert_eq!(app.token_entry.parent().as_ref(), Some(&form_parent));
+        assert_eq!(app.add_form_message.parent().as_ref(), Some(&form_parent));
+        assert_eq!(app.add_button.parent().as_ref(), Some(&form_parent));
+        assert_ne!(app.update_button.parent().as_ref(), Some(&form_parent));
+        let container = form_parent.downcast::<gtk::Box>().expect("add form box");
+        let children = container.children();
+        let index = |target: &gtk::Widget| {
+            children
+                .iter()
+                .position(|child| child == target)
+                .unwrap_or_else(|| panic!("missing child in add form"))
+        };
+        let name_widget = app.new_name_entry.clone().upcast::<gtk::Widget>();
+        let token_widget = app.token_entry.clone().upcast::<gtk::Widget>();
+        let add_widget = app.add_button.clone().upcast::<gtk::Widget>();
+        assert!(index(&name_widget) < index(&token_widget));
+        assert!(index(&token_widget) < index(&add_widget));
+        let classes = app.add_button.style_context().list_classes();
+        assert!(classes
+            .iter()
+            .any(|class| class.as_str() == "suggested-action"));
+
+        let token = "sk-fake-token-first";
+        app.token_entry.set_text(token);
+        app.add_button.clicked();
+        drain_events();
+        assert!(store.create_attempts().is_empty());
+        assert!(app.account_slots().is_empty());
+        assert_eq!(app.token_entry.text().as_str(), token);
+        assert_eq!(app.new_name_entry.text().as_str(), "");
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(
+            app.add_form_message.text().as_str(),
+            "Enter a name for the new account."
+        );
+        assert!(!app
+            .feedback_label
+            .text()
+            .contains("Enter a name for the new account."));
+        assert!(!app.feedback_label.text().contains(token));
+        assert_eq!(
+            app.window.focused_widget().as_ref(),
+            Some(app.new_name_entry.upcast_ref::<gtk::Widget>())
+        );
+        assert!(!window_labels_text(&app).contains(token));
+
+        app.new_name_entry.set_text("First");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(
+            store.create_attempts(),
+            vec![("First".to_string(), token.to_string())]
+        );
+        assert_eq!(app.account_names(), vec!["First"]);
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert_eq!(app.new_name_entry.text().as_str(), "");
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(app.feedback_label.text().contains("First"));
+        assert!(app.feedback_label.text().contains("not been applied"));
+        assert!(dispatch.calls().is_empty());
+        assert!(!window_labels_text(&app).contains(token));
+
+        app.new_name_entry.set_text("Second");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(store.create_attempts().len(), 1);
+        assert_eq!(
+            app.add_form_message.text().as_str(),
+            "Enter the OpenCode Go token for the new account."
+        );
+        assert_eq!(
+            app.window.focused_widget().as_ref(),
+            Some(app.token_entry.upcast_ref::<gtk::Widget>())
+        );
+        assert_eq!(app.new_name_entry.text().as_str(), "Second");
+
+        app.new_name_entry.set_text("");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(store.create_attempts().len(), 1);
+        assert_eq!(
+            app.add_form_message.text().as_str(),
+            "Enter a name and token for the new account."
+        );
+        assert_eq!(
+            app.window.focused_widget().as_ref(),
+            Some(app.new_name_entry.upcast_ref::<gtk::Widget>())
+        );
+    });
+}
+
+#[test]
+fn selected_account_update_is_blocked_while_new_account_form_has_text_and_add_preserves_selection()
+{
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::with_accounts(&[("u-1", "First", "sk-fake-first")]);
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "u-1");
+        assert_active_account(&app, "u-1", "First");
+        assert!(app.update_button.is_sensitive());
+
+        app.new_name_entry.set_text("Second");
+        drain_events();
+        assert!(!app.update_button.is_sensitive());
+        app.token_entry.set_text("sk-fake-second");
+        drain_events();
+        assert!(!app.update_button.is_sensitive());
+        app.update_button.clicked();
+        drain_events();
+        assert!(store.update_attempts().is_empty());
+        assert!(store.create_attempts().is_empty());
+        assert_eq!(
+            store.account_entry("u-1"),
+            Some(("First".to_string(), "sk-fake-first".to_string()))
+        );
+        assert_active_account(&app, "u-1", "First");
+        assert_eq!(app.new_name_entry.text().as_str(), "Second");
+        assert_eq!(app.token_entry.text().as_str(), "sk-fake-second");
+        assert!(window_labels_text(&app)
+            .contains("Update selected token is disabled while New account name has text"));
+        assert!(!window_labels_text(&app).contains("sk-fake-second"));
+        assert!(dispatch.calls().is_empty());
+
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(
+            store.create_attempts(),
+            vec![("Second".to_string(), "sk-fake-second".to_string())]
+        );
+        let second_slot = app
+            .account_slots()
+            .into_iter()
+            .find(|slot| app.account_name_for(slot).as_deref() == Some("Second"))
+            .expect("second slot");
+        assert_eq!(
+            store.account_entry("u-1"),
+            Some(("First".to_string(), "sk-fake-first".to_string()))
+        );
+        assert_eq!(
+            store.account_entry(&second_slot),
+            Some(("Second".to_string(), "sk-fake-second".to_string()))
+        );
+        assert_active_account(&app, "u-1", "First");
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert_eq!(app.new_name_entry.text().as_str(), "");
+        assert!(app.update_button.is_sensitive());
+        assert!(window_labels_text(&app).contains("not been applied"));
+        assert!(dispatch.calls().is_empty());
+
+        app.token_entry.set_text("sk-fake-first-2");
+        app.update_button.clicked();
+        drain_events();
+        assert_eq!(
+            store.update_attempts(),
+            vec![("u-1".to_string(), "sk-fake-first-2".to_string())]
+        );
+        assert_eq!(
+            store.account_entry("u-1"),
+            Some(("First".to_string(), "sk-fake-first-2".to_string()))
+        );
+        assert_eq!(
+            store.account_entry(&second_slot),
+            Some(("Second".to_string(), "sk-fake-second".to_string()))
+        );
+        assert_active_account(&app, "u-1", "First");
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert!(!window_labels_text(&app).contains("sk-fake-first-2"));
+        assert!(!window_labels_text(&app).contains("sk-fake-second"));
+        assert!(dispatch.calls().is_empty());
+    });
+}
+
+#[test]
+fn selection_change_or_keyring_reload_clears_pending_token_before_update() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::with_accounts(&[("u-1", "First", "sk-fake-first")]);
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        app.token_entry.set_text("sk-fake-new");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(app.token_entry.text().as_str(), "sk-fake-new");
+        assert!(window_labels_text(&app).contains("Enter a name for the new account."));
+
+        select_account(&app, "u-1");
+        assert_active_account(&app, "u-1", "First");
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert!(app.add_form_message.text().is_empty());
+        assert!(!window_labels_text(&app).contains("Enter a name for the new account."));
+        assert!(store.update_attempts().is_empty());
+        assert!(store.create_attempts().is_empty());
+        assert_eq!(
+            store.account_entry("u-1"),
+            Some(("First".to_string(), "sk-fake-first".to_string()))
+        );
+
+        app.update_button.clicked();
+        drain_events();
+        assert!(store.update_attempts().is_empty());
+        assert_eq!(
+            store.account_entry("u-1"),
+            Some(("First".to_string(), "sk-fake-first".to_string()))
+        );
+        assert!(app.feedback_label.text().contains("not saved"));
+
+        app.token_entry.set_text("sk-fake-pending-reload");
+        store.set_load_failure(Some(KeyringError::Locked));
+        app.retry_button.clicked();
+        drain_events();
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(app.add_form_message.text().is_empty());
+        assert!(store.update_attempts().is_empty());
+        assert!(!window_labels_text(&app).contains("sk-fake-pending-reload"));
+        assert!(dispatch.calls().is_empty());
     });
 }
 
