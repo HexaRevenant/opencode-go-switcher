@@ -6,6 +6,10 @@ from stdin, updates the existing credential stores of:
   - Gentle Shell agent home   (~/.gentle-shell/agent/auth.json), including
                               shared/linked Pi homes
   - Hermes profile            (~/.hermes/.env, OPENCODE_GO_API_KEY)
+  - Token Bar preferences     (~/.config/token-bar/credentials.json,
+                              opencodeGoKey)
+  - OpenCode auth profile     (~/.local/share/opencode/auth.json,
+                              opencode-go)
 
 It never changes model/provider selection or OpenCode Zen credentials, never
 makes network calls, never follows symlinks for writes, and never prints the
@@ -24,9 +28,10 @@ import sys
 import tempfile
 
 
-SCHEMA = "opencode-go-switcher.receiver.v1"
+SCHEMA = "opencode-go-switcher.receiver.v2"
 PROVIDER_ID = "opencode-go"
 HERMES_ENV_KEY = "OPENCODE_GO_API_KEY"
+TOKEN_BAR_KEY = "opencodeGoKey"
 MAX_TOKEN_BYTES = 512
 MAX_FILE_BYTES = 2 * 1024 * 1024
 _EXIT_CODES = {
@@ -87,6 +92,8 @@ def _invalid_report():
             "pi": _client("skipped", "not_attempted"),
             "gentle_shell": _client("skipped", "not_attempted"),
             "hermes": _client("skipped", "not_attempted"),
+            "token_bar": _client("skipped", "not_attempted"),
+            "opencode": _client("skipped", "not_attempted"),
         },
     }
 
@@ -317,6 +324,44 @@ def _update_auth_json(auth_path, token):
     _atomic_write(auth_path, content)
 
 
+def _update_token_bar_credentials(credentials_path, token):
+    raw = _read_optional_regular(credentials_path)
+    data = {} if raw is None else _parse_json_object(raw, "corrupt_json")
+    if TOKEN_BAR_KEY in data and not isinstance(data[TOKEN_BAR_KEY], str):
+        raise ClientFailure("corrupt_json")
+    updated = dict(data)
+    updated[TOKEN_BAR_KEY] = token
+    content = json.dumps(updated, indent=2, ensure_ascii=False).encode("utf-8")
+    _atomic_write(credentials_path, content)
+
+
+def _update_opencode_auth_json(auth_path, token):
+    raw = _read_optional_regular(auth_path)
+    data = {} if raw is None else _parse_json_object(raw, "corrupt_json")
+    if PROVIDER_ID in data:
+        existing = data[PROVIDER_ID]
+        if not isinstance(existing, dict):
+            raise ClientFailure("corrupt_json")
+        if existing.get("type") != "api":
+            raise ClientFailure("corrupt_json")
+        if not isinstance(existing.get("key"), str):
+            raise ClientFailure("corrupt_json")
+        if "metadata" in existing:
+            metadata = existing["metadata"]
+            if not isinstance(metadata, dict) or any(
+                not isinstance(value, str) for value in metadata.values()
+            ):
+                raise ClientFailure("corrupt_json")
+        credential = dict(existing)
+        credential["key"] = token
+    else:
+        credential = {"type": "api", "key": token}
+    updated = dict(data)
+    updated[PROVIDER_ID] = credential
+    content = json.dumps(updated, indent=2, ensure_ascii=False).encode("utf-8")
+    _atomic_write(auth_path, content)
+
+
 def _process_pi(home, token):
     pi_dir = home / ".pi" / "agent"
     try:
@@ -534,6 +579,42 @@ def _process_hermes(home, token):
         return _client("failed", "internal_error")
 
 
+def _process_token_bar(home, token):
+    token_bar_dir = home / ".config" / "token-bar"
+    try:
+        exists = _ensure_safe_profile_dir(token_bar_dir, home)
+    except ClientFailure as exc:
+        return _client("failed", exc.reason)
+    if not exists:
+        return _client("skipped", "profile_missing")
+    try:
+        _update_token_bar_credentials(
+            token_bar_dir / "credentials.json", token
+        )
+        return _client("updated", "updated")
+    except ClientFailure as exc:
+        return _client("failed", exc.reason)
+    except Exception:
+        return _client("failed", "internal_error")
+
+
+def _process_opencode(home, token):
+    opencode_dir = home / ".local" / "share" / "opencode"
+    try:
+        exists = _ensure_safe_profile_dir(opencode_dir, home)
+    except ClientFailure as exc:
+        return _client("failed", exc.reason)
+    if not exists:
+        return _client("skipped", "profile_missing")
+    try:
+        _update_opencode_auth_json(opencode_dir / "auth.json", token)
+        return _client("updated", "updated")
+    except ClientFailure as exc:
+        return _client("failed", exc.reason)
+    except Exception:
+        return _client("failed", "internal_error")
+
+
 def apply_key(token, home=None):
     """Validate ``token`` and update existing profiles under ``home``.
 
@@ -549,11 +630,15 @@ def apply_key(token, home=None):
         resolved_home, token, pi_result, pi_dir_exists
     )
     hermes_result = _process_hermes(resolved_home, token)
+    token_bar_result = _process_token_bar(resolved_home, token)
+    opencode_result = _process_opencode(resolved_home, token)
     return _build_report(
         {
             "pi": pi_result,
             "gentle_shell": gentle_result,
             "hermes": hermes_result,
+            "token_bar": token_bar_result,
+            "opencode": opencode_result,
         }
     )
 
@@ -576,6 +661,8 @@ def main(argv=None):
                         "pi": _client("failed", "internal_error"),
                         "gentle_shell": _client("failed", "internal_error"),
                         "hermes": _client("failed", "internal_error"),
+                        "token_bar": _client("failed", "internal_error"),
+                        "opencode": _client("failed", "internal_error"),
                     }
                 )
     sys.stdout.write(

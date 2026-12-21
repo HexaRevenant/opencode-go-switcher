@@ -8,7 +8,7 @@ use opencode_go_switcher::fleet::{
     dispatch, dispatch_with, list_devices, normalize_selection, normalize_usernames, plan_dispatch,
     DeviceId, DeviceReason, DispatchOptions, FleetReport, FleetResult, InvalidInput, Platform,
     SshCall, SshOutput, SshTransport, SystemSsh, Transport, TransportFailure, Usernames,
-    MAX_REMOTE_REPORT_BYTES, SCHEMA,
+    MAX_REMOTE_REPORT_BYTES,
 };
 use opencode_go_switcher::receiver::{apply, Status};
 use serde_json::{json, Value};
@@ -19,10 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+const EXPECTED_SCHEMA: &str = "opencode-go-switcher.fleet.v2";
 const POSIX_REMOTE: &str = r#"python3 -B -I -c 'import sys,io;d=sys.stdin.buffer.read();t,_,s=d.partition(b"\n");sys.stdin=type("_S",(),{"buffer":io.BytesIO(t+b"\n")});exec(compile(s,"receiver.py","exec"),{"__name__":"__main__","__file__":"receiver.py"})'"#;
 const WINDOWS_REMOTE: &str = r#"py -3 -B -I -c "import sys,io;d=sys.stdin.buffer.read();t,_,s=d.partition(b'\n');sys.stdin=type('_S',(),{'buffer':io.BytesIO(t+b'\n')});exec(compile(s,'receiver.py','exec'),{'__name__':'__main__','__file__':'receiver.py'})""#;
 const RECEIVER_BYTES: &[u8] = include_bytes!("../receiver.py");
-const UPDATED_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v1","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"}}}"#;
+const UPDATED_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"updated","reason":"updated"}}}"#;
 const ALL_ADDRESSES: [&str; 6] = [
     "192.168.1.31",
     "192.168.1.42",
@@ -142,6 +143,33 @@ fn make_profiles(home: &Path, pi: bool, gentle: bool, hermes: bool, old: &str) -
         )
         .unwrap();
     }
+    let token_bar = home.join(".config/token-bar/credentials.json");
+    fs::create_dir_all(token_bar.parent().unwrap()).unwrap();
+    fs::write(
+        &token_bar,
+        serde_json::to_string_pretty(&json!({
+            "theme": "dark",
+            "preferences": {"nested": true},
+            "opencodeGoKey": old,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let opencode = home.join(".local/share/opencode/auth.json");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(
+        &opencode,
+        serde_json::to_string_pretty(&json!({
+            "anthropic": {"type": "api", "key": "sk-keep-opencode"},
+            "opencode-go": {
+                "type": "api",
+                "key": old,
+                "metadata": {"account": "shared"},
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     home.to_path_buf()
 }
 
@@ -167,6 +195,20 @@ fn hermes_env(home: &Path) -> String {
     fs::read_to_string(home.join(".hermes/.env")).unwrap()
 }
 
+fn token_bar_key(home: &Path) -> String {
+    read_json(&home.join(".config/token-bar/credentials.json"))["opencodeGoKey"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn opencode_key(home: &Path) -> String {
+    read_json(&home.join(".local/share/opencode/auth.json"))["opencode-go"]["key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 fn assert_all_clients(home: &Path, token: &str) {
     assert_eq!(pi_key(home), token);
     assert_eq!(gentle_key(home), token);
@@ -182,11 +224,31 @@ fn assert_all_clients(home: &Path, token: &str) {
         read_json(&home.join(".gentle-shell/agent/auth.json"))["openai"],
         json!({"type": "api_key", "key": "sk-keep-gentle"})
     );
+    assert_eq!(token_bar_key(home), token);
+    let bar = read_json(&home.join(".config/token-bar/credentials.json"));
+    assert_eq!(bar["theme"], "dark");
+    assert_eq!(bar["preferences"], json!({"nested": true}));
+    assert_eq!(opencode_key(home), token);
+    let opencode = read_json(&home.join(".local/share/opencode/auth.json"));
+    assert_eq!(
+        opencode["opencode-go"],
+        json!({"type": "api", "key": token, "metadata": {"account": "shared"}})
+    );
+    assert_eq!(
+        opencode["anthropic"],
+        json!({"type": "api", "key": "sk-keep-opencode"})
+    );
 }
 
 fn assert_clients_updated(report: &FleetReport, index: usize) {
     let clients = &report.devices[index].clients;
-    for client in [&clients.pi, &clients.gentle_shell, &clients.hermes] {
+    for client in [
+        &clients.pi,
+        &clients.gentle_shell,
+        &clients.hermes,
+        &clients.token_bar,
+        &clients.opencode,
+    ] {
         assert_eq!(client.status, Status::Updated);
         assert_eq!(
             client.reason,
@@ -201,7 +263,7 @@ fn assert_report_shape(report: &FleetReport) -> Value {
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort();
     assert_eq!(keys, ["devices", "exit_code", "ok", "result", "schema"]);
-    assert_eq!(obj["schema"], SCHEMA);
+    assert_eq!(obj["schema"], EXPECTED_SCHEMA);
     assert_eq!(report.ok, report.result == FleetResult::Updated);
     assert_eq!(report.exit_code, report.result.exit_code());
     for (index, device) in report.devices.iter().enumerate() {
@@ -233,7 +295,10 @@ fn assert_report_shape(report: &FleetReport) -> Value {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(client_keys, ["pi", "gentle_shell", "hermes"]);
+        assert_eq!(
+            client_keys,
+            ["pi", "gentle_shell", "hermes", "token_bar", "opencode"]
+        );
         for client in device_value["clients"].as_object().unwrap().values() {
             let mut keys: Vec<&str> = client
                 .as_object()
@@ -254,7 +319,7 @@ fn assert_report_shape(report: &FleetReport) -> Value {
 
 fn assert_invalid_report(report: &FleetReport) {
     assert_report_shape(report);
-    assert_eq!(report.schema, SCHEMA);
+    assert_eq!(report.schema, EXPECTED_SCHEMA);
     assert_eq!(report.result, FleetResult::InvalidInput);
     assert!(!report.ok);
     assert_eq!(report.exit_code, 2);
@@ -1108,7 +1173,7 @@ fn legion_updates_in_process_only_when_149_is_local() {
 }
 
 #[test]
-fn only_all_three_clients_updated_is_complete_and_partial_outcomes_are_typed() {
+fn only_all_five_clients_updated_is_complete_and_partial_outcomes_are_typed() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
     let homes = homes_for(
@@ -1137,7 +1202,7 @@ fn only_all_three_clients_updated_is_complete_and_partial_outcomes_are_typed() {
     let corrupt_pi = windows_home.join(".pi/agent/auth.json");
     fs::create_dir_all(corrupt_pi.parent().unwrap()).unwrap();
     fs::write(&corrupt_pi, b"{\"opencode-go\":").unwrap();
-    make_profiles(&neo_home, false, false, false, "sk-old");
+    fs::create_dir_all(&neo_home).unwrap();
     let neo_corrupt = neo_home.join(".pi/agent/auth.json");
     fs::create_dir_all(neo_corrupt.parent().unwrap()).unwrap();
     fs::write(&neo_corrupt, b"{\"opencode-go\":").unwrap();
@@ -1164,6 +1229,8 @@ fn only_all_three_clients_updated_is_complete_and_partial_outcomes_are_typed() {
     );
     assert_eq!(device.clients.gentle_shell.status, Status::Skipped);
     assert_eq!(device.clients.hermes.status, Status::Updated);
+    assert_eq!(device.clients.token_bar.status, Status::Updated);
+    assert_eq!(device.clients.opencode.status, Status::Updated);
     assert!(!hex_home.join(".pi").exists());
     assert!(!hex_home.join(".gentle-shell").exists());
 
@@ -1179,6 +1246,8 @@ fn only_all_three_clients_updated_is_complete_and_partial_outcomes_are_typed() {
     );
     assert_eq!(device.clients.gentle_shell.status, Status::Updated);
     assert_eq!(device.clients.hermes.status, Status::Updated);
+    assert_eq!(device.clients.token_bar.status, Status::Updated);
+    assert_eq!(device.clients.opencode.status, Status::Updated);
 
     let before_mac = tree_state(&mac_home);
     let report = dispatch_with(token, &["mac-mini"], None, &options, &mut fake);
@@ -1192,6 +1261,8 @@ fn only_all_three_clients_updated_is_complete_and_partial_outcomes_are_typed() {
         &device.clients.pi,
         &device.clients.gentle_shell,
         &device.clients.hermes,
+        &device.clients.token_bar,
+        &device.clients.opencode,
     ] {
         assert_eq!(client.status, Status::Skipped);
         assert_eq!(
@@ -1216,6 +1287,8 @@ fn only_all_three_clients_updated_is_complete_and_partial_outcomes_are_typed() {
     assert_eq!(device.result, FleetResult::Partial);
     assert_eq!(device.reason, DeviceReason::ClientSkipped);
     assert_eq!(device.clients.hermes.status, Status::Updated);
+    assert_eq!(device.clients.token_bar.status, Status::Updated);
+    assert_eq!(device.clients.opencode.status, Status::Updated);
     assert_eq!(device.clients.pi.status, Status::Skipped);
     assert!(hermes_env(&local_home).contains(token));
     assert!(!local_home.join(".pi").exists());
@@ -1245,6 +1318,132 @@ fn only_all_three_clients_updated_is_complete_and_partial_outcomes_are_typed() {
 }
 
 #[test]
+fn only_new_clients_or_missing_new_clients_never_full_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let homes = homes_for(base, &["192.168.1.31", "192.168.1.42"]);
+    let mut fake = FakeSsh::new(&homes);
+    let options = DispatchOptions {
+        local_home: None,
+        local_addresses: Some(&[]),
+    };
+    let token = "sk-fabricated-only-new-outcome";
+    let hex_home = homes[0].1.clone();
+    fs::create_dir_all(hex_home.join(".config/token-bar")).unwrap();
+    fs::create_dir_all(hex_home.join(".local/share/opencode")).unwrap();
+
+    let report = dispatch_with(token, &["hexatron"], None, &options, &mut fake);
+    assert_report_shape(&report);
+    assert_eq!(report.result, FleetResult::Partial);
+    assert_eq!(report.exit_code, 4);
+    assert!(!report.ok);
+    let device = &report.devices[0];
+    assert_eq!(device.result, FleetResult::Partial);
+    assert_eq!(device.reason, DeviceReason::ClientSkipped);
+    assert!(!device.ok);
+    for client in [
+        &device.clients.pi,
+        &device.clients.gentle_shell,
+        &device.clients.hermes,
+    ] {
+        assert_eq!(client.status, Status::Skipped);
+        assert_eq!(
+            client.reason,
+            opencode_go_switcher::receiver::Reason::ProfileMissing
+        );
+    }
+    for client in [&device.clients.token_bar, &device.clients.opencode] {
+        assert_eq!(client.status, Status::Updated);
+        assert_eq!(
+            client.reason,
+            opencode_go_switcher::receiver::Reason::Updated
+        );
+    }
+    assert_eq!(
+        read_json(&hex_home.join(".config/token-bar/credentials.json")),
+        json!({"opencodeGoKey": token})
+    );
+    assert_eq!(
+        read_json(&hex_home.join(".local/share/opencode/auth.json")),
+        json!({"opencode-go": {"type": "api", "key": token}})
+    );
+    for directory in [".pi", ".gentle-shell", ".hermes"] {
+        assert!(!hex_home.join(directory).exists());
+    }
+    assert_no_secret(&report, &[token]);
+    assert_eq!(fake.calls.len(), 1);
+
+    let windows_home = homes[1].1.clone();
+    for (path, content) in [
+        (
+            windows_home.join(".pi/agent/auth.json"),
+            json!({"opencode-go": {"type": "api_key", "key": "sk-old"}}),
+        ),
+        (
+            windows_home.join(".gentle-shell/agent/auth.json"),
+            json!({"opencode-go": {"type": "api_key", "key": "sk-old"}}),
+        ),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_string_pretty(&content).unwrap()).unwrap();
+    }
+    let hermes_path = windows_home.join(".hermes/.env");
+    fs::create_dir_all(hermes_path.parent().unwrap()).unwrap();
+    fs::write(&hermes_path, "OPENCODE_GO_API_KEY=sk-old\n").unwrap();
+
+    let report = dispatch_with(token, &["windows"], None, &options, &mut fake);
+    assert_report_shape(&report);
+    assert_eq!(report.result, FleetResult::Partial);
+    assert_eq!(report.exit_code, 4);
+    assert!(!report.ok);
+    let device = &report.devices[0];
+    assert_eq!(device.result, FleetResult::Partial);
+    assert_eq!(device.reason, DeviceReason::ClientSkipped);
+    for client in [
+        &device.clients.pi,
+        &device.clients.gentle_shell,
+        &device.clients.hermes,
+    ] {
+        assert_eq!(client.status, Status::Updated);
+    }
+    for client in [&device.clients.token_bar, &device.clients.opencode] {
+        assert_eq!(client.status, Status::Skipped);
+        assert_eq!(
+            client.reason,
+            opencode_go_switcher::receiver::Reason::ProfileMissing
+        );
+    }
+    assert!(!windows_home.join(".config").exists());
+    assert!(!windows_home.join(".local").exists());
+    assert_no_secret(&report, &[token]);
+
+    let local_home = base.join("local-only-new");
+    fs::create_dir_all(local_home.join(".config/token-bar")).unwrap();
+    fs::create_dir_all(local_home.join(".local/share/opencode")).unwrap();
+    let local_options = DispatchOptions {
+        local_home: Some(&local_home),
+        local_addresses: Some(&["192.168.1.149".to_string()]),
+    };
+    let report = dispatch_with(token, &["legion"], None, &local_options, &mut fake);
+    assert_report_shape(&report);
+    assert_eq!(report.result, FleetResult::Partial);
+    let device = &report.devices[0];
+    assert_eq!(device.transport, Transport::Local);
+    assert_eq!(device.reason, DeviceReason::ClientSkipped);
+    assert_eq!(device.clients.token_bar.status, Status::Updated);
+    assert_eq!(device.clients.opencode.status, Status::Updated);
+    assert_eq!(
+        read_json(&local_home.join(".config/token-bar/credentials.json")),
+        json!({"opencodeGoKey": token})
+    );
+    assert_eq!(
+        read_json(&local_home.join(".local/share/opencode/auth.json")),
+        json!({"opencode-go": {"type": "api", "key": token}})
+    );
+    assert!(!local_home.join(".pi").exists());
+}
+
+#[test]
 fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leaks() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
@@ -1265,9 +1464,11 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
         "pi": {"status": "updated", "reason": "updated"},
         "gentle_shell": {"status": "updated", "reason": "updated"},
         "hermes": {"status": "updated", "reason": "updated"},
+        "token_bar": {"status": "updated", "reason": "updated"},
+        "opencode": {"status": "updated", "reason": "updated"},
     });
     let injected_reason = json!({
-        "schema": "opencode-go-switcher.receiver.v1",
+        "schema": "opencode-go-switcher.receiver.v2",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1275,10 +1476,12 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             "pi": {"status": "updated", "reason": format!("{token} HOSTILE_MARKER")},
             "gentle_shell": {"status": "updated", "reason": "updated"},
             "hermes": {"status": "updated", "reason": "updated"},
+            "token_bar": {"status": "updated", "reason": "updated"},
+            "opencode": {"status": "updated", "reason": "updated"},
         },
     });
     let extra_field = json!({
-        "schema": "opencode-go-switcher.receiver.v1",
+        "schema": "opencode-go-switcher.receiver.v2",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1286,7 +1489,7 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
         "extra": format!("HOSTILE_MARKER {token}"),
     });
     let missing_client = json!({
-        "schema": "opencode-go-switcher.receiver.v1",
+        "schema": "opencode-go-switcher.receiver.v2",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1295,8 +1498,38 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             "gentle_shell": {"status": "updated", "reason": "updated"},
         },
     });
-    let bad_status = json!({
+    let missing_new_client = json!({
+        "schema": "opencode-go-switcher.receiver.v2",
+        "ok": true,
+        "result": "updated",
+        "exit_code": 0,
+        "clients": {
+            "pi": {"status": "updated", "reason": "updated"},
+            "gentle_shell": {"status": "updated", "reason": "updated"},
+            "hermes": {"status": "updated", "reason": "updated"},
+            "token_bar": {"status": "updated", "reason": "updated"},
+        },
+    });
+    let mut extra_client = json!({
+        "schema": "opencode-go-switcher.receiver.v2",
+        "ok": true,
+        "result": "updated",
+        "exit_code": 0,
+        "clients": valid_clients,
+    });
+    extra_client["clients"].as_object_mut().unwrap().insert(
+        "extra".to_string(),
+        json!({"status": "updated", "reason": "updated"}),
+    );
+    let stale_v1 = json!({
         "schema": "opencode-go-switcher.receiver.v1",
+        "ok": true,
+        "result": "updated",
+        "exit_code": 0,
+        "clients": valid_clients,
+    });
+    let bad_status = json!({
+        "schema": "opencode-go-switcher.receiver.v2",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1304,24 +1537,26 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             "pi": {"status": [], "reason": "updated"},
             "gentle_shell": {"status": "updated", "reason": "updated"},
             "hermes": {"status": "updated", "reason": "updated"},
+            "token_bar": {"status": "updated", "reason": "updated"},
+            "opencode": {"status": "updated", "reason": "updated"},
         },
     });
     let bad_result = json!({
-        "schema": "opencode-go-switcher.receiver.v1",
+        "schema": "opencode-go-switcher.receiver.v2",
         "ok": true,
         "result": [],
         "exit_code": 0,
         "clients": valid_clients,
     });
     let inconsistent_ok = json!({
-        "schema": "opencode-go-switcher.receiver.v1",
+        "schema": "opencode-go-switcher.receiver.v2",
         "ok": false,
         "result": "updated",
         "exit_code": 0,
         "clients": valid_clients,
     });
     let bad_exit_field = json!({
-        "schema": "opencode-go-switcher.receiver.v1",
+        "schema": "opencode-go-switcher.receiver.v2",
         "ok": true,
         "result": "updated",
         "exit_code": 4,
@@ -1346,6 +1581,30 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             FakeReply::Raw {
                 exit_code: 0,
                 stdout: missing_client.to_string().into_bytes(),
+            },
+            DeviceReason::InvalidResponse,
+        ),
+        (
+            "missing-new-client",
+            FakeReply::Raw {
+                exit_code: 0,
+                stdout: missing_new_client.to_string().into_bytes(),
+            },
+            DeviceReason::InvalidResponse,
+        ),
+        (
+            "extra-client",
+            FakeReply::Raw {
+                exit_code: 0,
+                stdout: extra_client.to_string().into_bytes(),
+            },
+            DeviceReason::InvalidResponse,
+        ),
+        (
+            "stale-v1",
+            FakeReply::Raw {
+                exit_code: 0,
+                stdout: stale_v1.to_string().into_bytes(),
             },
             DeviceReason::InvalidResponse,
         ),
@@ -1464,6 +1723,8 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             &device.clients.pi,
             &device.clients.gentle_shell,
             &device.clients.hermes,
+            &device.clients.token_bar,
+            &device.clients.opencode,
         ] {
             assert_eq!(client.status, Status::Skipped, "{name}");
             assert_eq!(
@@ -1723,6 +1984,8 @@ exit "$(cat {exit})"
         &report.devices[0].clients.pi,
         &report.devices[0].clients.gentle_shell,
         &report.devices[0].clients.hermes,
+        &report.devices[0].clients.token_bar,
+        &report.devices[0].clients.opencode,
     ] {
         assert_eq!(client.status, Status::Skipped);
         assert_eq!(

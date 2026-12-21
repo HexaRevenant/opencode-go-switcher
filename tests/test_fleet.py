@@ -24,8 +24,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ROOT / "fleet.py"
 RECEIVER = ROOT / "receiver.py"
-SCHEMA = "opencode-go-switcher.fleet.v1"
-CLIENTS = ("pi", "gentle_shell", "hermes")
+SCHEMA = "opencode-go-switcher.fleet.v2"
+CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
 ALL_IDS = (
     "hexatron",
     "windows",
@@ -271,6 +271,8 @@ class FleetTest(unittest.TestCase):
         pi=True,
         gentle=True,
         hermes=True,
+        token_bar=True,
+        opencode=True,
         old="sk-fabricated-old",
     ):
         home = Path(home)
@@ -306,6 +308,40 @@ class FleetTest(unittest.TestCase):
                 "UNRELATED=keep\n",
                 encoding="utf-8",
             )
+        if token_bar:
+            path = home / ".config" / "token-bar" / "credentials.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "theme": "dark",
+                        "preferences": {"nested": True},
+                        "opencodeGoKey": old,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        if opencode:
+            path = home / ".local" / "share" / "opencode" / "auth.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "anthropic": {
+                            "type": "api",
+                            "key": "sk-keep-opencode",
+                        },
+                        "opencode-go": {
+                            "type": "api",
+                            "key": old,
+                            "metadata": {"account": "shared"},
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         return home
 
     def read_pi_key(self, home):
@@ -324,6 +360,45 @@ class FleetTest(unittest.TestCase):
 
     def read_hermes_env(self, home):
         return (Path(home) / ".hermes" / ".env").read_text(encoding="utf-8")
+
+    def read_token_bar_key(self, home):
+        return json.loads(
+            (Path(home) / ".config" / "token-bar" / "credentials.json").read_text(
+                encoding="utf-8"
+            )
+        )
+
+    def read_opencode_auth(self, home):
+        return json.loads(
+            (Path(home) / ".local" / "share" / "opencode" / "auth.json").read_text(
+                encoding="utf-8"
+            )
+        )
+
+    def assert_new_clients(self, home, token):
+        token_bar = self.read_token_bar_key(home)
+        self.assertEqual(
+            list(token_bar), ["theme", "preferences", "opencodeGoKey"]
+        )
+        self.assertEqual(token_bar["theme"], "dark")
+        self.assertEqual(token_bar["preferences"], {"nested": True})
+        self.assertEqual(token_bar["opencodeGoKey"], token)
+        opencode = self.read_opencode_auth(home)
+        self.assertEqual(
+            list(opencode), ["anthropic", "opencode-go"]
+        )
+        self.assertEqual(
+            opencode["anthropic"],
+            {"type": "api", "key": "sk-keep-opencode"},
+        )
+        self.assertEqual(
+            opencode["opencode-go"],
+            {
+                "type": "api",
+                "key": token,
+                "metadata": {"account": "shared"},
+            },
+        )
 
     def tree_snapshot(self, root):
         state = {}
@@ -606,6 +681,7 @@ class FleetTest(unittest.TestCase):
             f"OPENCODE_GO_API_KEY={token}\n",
             self.read_hermes_env(self.local_home),
         )
+        self.assert_new_clients(self.local_home, token)
 
         for address in (
             "192.168.1.31",
@@ -635,6 +711,7 @@ class FleetTest(unittest.TestCase):
             self.assertIn(f"OPENCODE_GO_API_KEY={token}\n", env_text)
             self.assertIn("OPENCODE_ZEN_API_KEY=zen-keep\n", env_text)
             self.assertIn("UNRELATED=keep\n", env_text)
+            self.assert_new_clients(home, token)
         self.assertEqual(
             self.tree_snapshot(self.hosts["192.168.1.149"]), untouched_before
         )
@@ -733,6 +810,7 @@ class FleetTest(unittest.TestCase):
             self.assertIn(
                 f"OPENCODE_GO_API_KEY={token}\n", self.read_hermes_env(home)
             )
+            self.assert_new_clients(home, token)
 
         def assert_other_devices_untouched():
             for key, snapshot in other_before.items():
@@ -947,6 +1025,7 @@ class FleetTest(unittest.TestCase):
             "OPENCODE_ZEN_API_KEY=zen-keep\n",
             self.read_hermes_env(self.local_home),
         )
+        self.assert_new_clients(self.local_home, token_a)
         self.assertEqual(self.tree_snapshot(self.process_home), process_before)
         self.assertEqual(self.tree_snapshot(self.hosts["192.168.1.149"]), remote_before)
 
@@ -1010,6 +1089,7 @@ class FleetTest(unittest.TestCase):
         self.assertIn(
             f"OPENCODE_GO_API_KEY={token}\n", self.read_hermes_env(home)
         )
+        self.assert_new_clients(home, token)
 
         calls = self.ssh_calls()
         self.assertEqual(len(calls), 1)
@@ -1148,7 +1228,7 @@ class FleetTest(unittest.TestCase):
             for name in CLIENTS
         }
         injected_reason = {
-            "schema": "opencode-go-switcher.receiver.v1",
+            "schema": "opencode-go-switcher.receiver.v2",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1161,7 +1241,7 @@ class FleetTest(unittest.TestCase):
             },
         }
         extra_field = {
-            "schema": "opencode-go-switcher.receiver.v1",
+            "schema": "opencode-go-switcher.receiver.v2",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1169,7 +1249,7 @@ class FleetTest(unittest.TestCase):
             "extra": "HOSTILE_MARKER {token}",
         }
         bad_status = {
-            "schema": "opencode-go-switcher.receiver.v1",
+            "schema": "opencode-go-switcher.receiver.v2",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1179,11 +1259,39 @@ class FleetTest(unittest.TestCase):
             },
         }
         bad_result = {
-            "schema": "opencode-go-switcher.receiver.v1",
+            "schema": "opencode-go-switcher.receiver.v2",
             "ok": True,
             "result": [],
             "exit_code": 0,
             "clients": valid_clients,
+        }
+        stale_v1 = {
+            "schema": "opencode-go-switcher.receiver.v1",
+            "ok": True,
+            "result": "updated",
+            "exit_code": 0,
+            "clients": valid_clients,
+        }
+        missing_new_client = {
+            "schema": "opencode-go-switcher.receiver.v2",
+            "ok": True,
+            "result": "updated",
+            "exit_code": 0,
+            "clients": {
+                name: client
+                for name, client in valid_clients.items()
+                if name != "opencode"
+            },
+        }
+        extra_client = {
+            "schema": "opencode-go-switcher.receiver.v2",
+            "ok": True,
+            "result": "updated",
+            "exit_code": 0,
+            "clients": {
+                **valid_clients,
+                "extra": {"status": "updated", "reason": "updated"},
+            },
         }
         cases = [
             ("invalid-json", 0, '{"HOSTILE_MARKER":"{token}",'),
@@ -1191,12 +1299,15 @@ class FleetTest(unittest.TestCase):
             ("extra-field", 0, json.dumps(extra_field)),
             ("bad-status-type", 0, json.dumps(bad_status)),
             ("bad-result-type", 0, json.dumps(bad_result)),
+            ("stale-v1", 0, json.dumps(stale_v1)),
+            ("missing-new-client", 0, json.dumps(missing_new_client)),
+            ("extra-client", 0, json.dumps(extra_client)),
             (
                 "exit-mismatch",
                 4,
                 json.dumps(
                     {
-                        "schema": "opencode-go-switcher.receiver.v1",
+                        "schema": "opencode-go-switcher.receiver.v2",
                         "ok": True,
                         "result": "updated",
                         "exit_code": 0,
@@ -1261,11 +1372,20 @@ class FleetTest(unittest.TestCase):
                     "reason": "profile_missing",
                 },
                 "hermes": {"status": "updated", "reason": "updated"},
+                "token_bar": {
+                    "status": "updated",
+                    "reason": "updated",
+                },
+                "opencode": {
+                    "status": "updated",
+                    "reason": "updated",
+                },
             },
         )
         self.assertEqual(
             self.read_hermes_env(hex_home).count(token), 1
         )
+        self.assert_new_clients(hex_home, token)
         self.assertFalse((hex_home / ".pi" / "agent").exists())
         self.assertFalse((hex_home / ".gentle-shell" / "agent").exists())
 
@@ -1290,6 +1410,9 @@ class FleetTest(unittest.TestCase):
         )
         self.assertEqual(device["clients"]["gentle_shell"]["status"], "updated")
         self.assertEqual(device["clients"]["hermes"]["status"], "updated")
+        self.assertEqual(device["clients"]["token_bar"]["status"], "updated")
+        self.assertEqual(device["clients"]["opencode"]["status"], "updated")
+        self.assert_new_clients(win_home, token)
 
         report, _, _ = self.call_dispatch(
             fleet, token, selection=["mac-mini"], local_addresses=()
@@ -1305,6 +1428,92 @@ class FleetTest(unittest.TestCase):
             self.assertEqual(
                 client, {"status": "skipped", "reason": "profile_missing"}
             )
+
+    def test_only_new_client_profiles_are_not_full_device_or_fleet_success(self):
+        fleet = self.load_fleet()
+        token = "sk-fabricated-only-new"
+        hex_home = self.hosts["192.168.1.31"]
+        (hex_home / ".config" / "token-bar").mkdir(parents=True)
+        (hex_home / ".local" / "share" / "opencode").mkdir(parents=True)
+
+        report, out, err = self.call_dispatch(
+            fleet, token, selection=["hexatron"], local_addresses=()
+        )
+        self.assert_report_shape(report)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(report["result"], "partial")
+        self.assertEqual(report["exit_code"], 4)
+        self.assertFalse(report["ok"])
+        device = report["devices"][0]
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        self.assertFalse(device["ok"])
+        self.assertEqual(
+            device["clients"],
+            {
+                "pi": {"status": "skipped", "reason": "profile_missing"},
+                "gentle_shell": {
+                    "status": "skipped",
+                    "reason": "profile_missing",
+                },
+                "hermes": {
+                    "status": "skipped",
+                    "reason": "profile_missing",
+                },
+                "token_bar": {
+                    "status": "updated",
+                    "reason": "updated",
+                },
+                "opencode": {
+                    "status": "updated",
+                    "reason": "updated",
+                },
+            },
+        )
+        self.assertEqual(
+            self.read_token_bar_key(hex_home),
+            {"opencodeGoKey": token},
+        )
+        self.assertEqual(
+            self.read_opencode_auth(hex_home),
+            {"opencode-go": {"type": "api", "key": token}},
+        )
+        for directory in (".pi", ".gentle-shell", ".hermes"):
+            self.assertFalse((hex_home / directory).exists())
+        self.assertNotIn(token, json.dumps(report))
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["destination"], "192.168.1.31")
+        self.assertEqual(calls[0]["kind"], "dispatch")
+
+        old_home = self.hosts["192.168.1.42"]
+        self.make_profiles(
+            old_home, token_bar=False, opencode=False, old="sk-fabricated-old"
+        )
+        report, out, err = self.call_dispatch(
+            fleet, token, selection=["windows"], local_addresses=()
+        )
+        self.assert_report_shape(report)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(report["result"], "partial")
+        self.assertEqual(report["exit_code"], 4)
+        self.assertFalse(report["ok"])
+        device = report["devices"][0]
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        for client in ("pi", "gentle_shell", "hermes"):
+            self.assertEqual(
+                device["clients"][client],
+                {"status": "updated", "reason": "updated"},
+            )
+        for client in ("token_bar", "opencode"):
+            self.assertEqual(
+                device["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
+        self.assertFalse((old_home / ".config").exists())
+        self.assertFalse((old_home / ".local").exists())
+        self.assertNotIn(token, json.dumps(report))
 
     def test_safe_partial_results_when_one_host_fails(self):
         fleet = self.load_fleet()

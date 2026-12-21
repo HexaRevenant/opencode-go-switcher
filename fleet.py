@@ -15,10 +15,10 @@ import socket
 import subprocess
 
 
-SCHEMA = "opencode-go-switcher.fleet.v1"
-RECEIVER_SCHEMA = "opencode-go-switcher.receiver.v1"
+SCHEMA = "opencode-go-switcher.fleet.v2"
+RECEIVER_SCHEMA = "opencode-go-switcher.receiver.v2"
 RECEIVER_PATH = Path(__file__).resolve().with_name("receiver.py")
-CLIENT_NAMES = ("pi", "gentle_shell", "hermes")
+CLIENT_NAMES = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
 EXIT_CODES = {
     "updated": 0,
     "failed": 1,

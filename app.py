@@ -23,8 +23,9 @@ DESCRIPTION = (
     "seleccionados. Requiere confiar en cada destino."
 )
 RESTART_ACTION = (
-    "After applying, restart Pi, Gentle Shell, Hermes, and any Hermes "
-    "gateway, or open a new session, so they load the new credential."
+    "After applying, restart Pi, Gentle Shell, Hermes, Token Bar, and "
+    "OpenCode, including any Hermes gateway, or open a new session, so "
+    "they load the new credential."
 )
 SECRET_SCHEMA_NAME = "org.opencode-go-switcher.tokens"
 SCHEMA_ATTRIBUTE = "slot"
@@ -84,7 +85,7 @@ REASON_TEXT = {
 RESULT_SUMMARIES = {
     "updated": (
         "Complete — all selected clients updated",
-        "Every selected device updated Pi, Gentle Shell, and Hermes.",
+        "Every selected device updated Pi, Gentle Shell, Hermes, Token Bar, and OpenCode.",
     ),
     "partial": (
         "Partial — some selected devices or clients were not updated",
@@ -228,7 +229,7 @@ class SwitcherApp:
         title.set_xalign(0.0)
         header.pack_start(title, False, False, 0)
         subtitle = self._label(
-            "Switch the OpenCode Go key for Pi, Gentle Shell, and Hermes."
+            "Switch the OpenCode Go key for Pi, Gentle Shell, Hermes, Token Bar, and OpenCode."
         )
         subtitle.set_valign(Gtk.Align.CENTER)
         header.pack_start(subtitle, True, True, 0)
@@ -890,7 +891,15 @@ class SwitcherApp:
             self.result_detail.set_text(detail + " No device results were returned.")
             self.result_restart.set_text("")
             return
-        headers = ("Device", "Pi", "Gentle Shell", "Hermes", "Device result")
+        headers = (
+            "Device",
+            "Pi",
+            "Gentle Shell",
+            "Hermes",
+            "Token Bar",
+            "OpenCode",
+            "Device result",
+        )
         for column, text in enumerate(headers):
             header = Gtk.Label()
             header.set_markup(f"<b>{text}</b>")
@@ -908,7 +917,8 @@ class SwitcherApp:
             if not isinstance(clients, dict):
                 clients = {}
             for column, key in enumerate(
-                ("pi", "gentle_shell", "hermes"), start=1
+                ("pi", "gentle_shell", "hermes", "token_bar", "opencode"),
+                start=1,
             ):
                 self.results_grid.attach(
                     self._label(
@@ -924,7 +934,7 @@ class SwitcherApp:
                 self._label(
                     self._device_result_cell(device), max_width_chars=14
                 ),
-                4,
+                6,
                 row,
                 1,
                 1,

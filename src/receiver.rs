@@ -1,8 +1,9 @@
 //! Per-device OpenCode Go credential receiver.
 //!
 //! This module is the Rust local implementation of the receiver protocol. It
-//! updates existing Pi, Gentle Shell, and Hermes profiles under a caller
-//! supplied home directory without printing or returning the token.
+//! updates existing Pi, Gentle Shell, Hermes, Token Bar, and OpenCode profiles
+//! under a caller supplied home directory without printing or returning the
+//! token.
 //!
 //! The protocol is the same as the shipped Python remote payload
 //! (`receiver.py`): `apply` validates one token, updates only the existing
@@ -20,18 +21,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use zeroize::Zeroizing;
 
-pub const SCHEMA: &str = "opencode-go-switcher.receiver.v1";
+pub const SCHEMA: &str = "opencode-go-switcher.receiver.v2";
 pub const MAX_TOKEN_BYTES: usize = 512;
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const PROVIDER_ID: &str = "opencode-go";
 pub const HERMES_ENV_KEY: &str = "OPENCODE_GO_API_KEY";
+pub const TOKEN_BAR_KEY: &str = "opencodeGoKey";
 
 const HERMES_ENV_KEY_CF: &str = "opencode_go_api_key";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Schema {
-    #[serde(rename = "opencode-go-switcher.receiver.v1")]
-    V1,
+    #[serde(rename = "opencode-go-switcher.receiver.v2")]
+    V2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -125,6 +127,8 @@ pub struct Clients {
     pub pi: ClientReport,
     pub gentle_shell: ClientReport,
     pub hermes: ClientReport,
+    pub token_bar: ClientReport,
+    pub opencode: ClientReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +159,8 @@ impl Report {
             &self.clients.pi,
             &self.clients.gentle_shell,
             &self.clients.hermes,
+            &self.clients.token_bar,
+            &self.clients.opencode,
         ];
         if self.result == ReportResult::InvalidInput {
             return clients.iter().all(|client| {
@@ -203,10 +209,14 @@ pub fn apply(home: &Path, token: &str) -> Report {
     let (pi_result, pi_dir_exists) = process_pi(home, token);
     let gentle_result = process_gentle(home, token, &pi_result, pi_dir_exists);
     let hermes_result = process_hermes(home, token);
+    let token_bar_result = process_token_bar(home, token);
+    let opencode_result = process_opencode(home, token);
     build_report(Clients {
         pi: pi_result,
         gentle_shell: gentle_result,
         hermes: hermes_result,
+        token_bar: token_bar_result,
+        opencode: opencode_result,
     })
 }
 
@@ -216,14 +226,16 @@ fn invalid_report() -> Report {
         reason: Reason::NotAttempted,
     };
     Report {
-        schema: Schema::V1,
+        schema: Schema::V2,
         ok: false,
         result: ReportResult::InvalidInput,
         exit_code: ReportResult::InvalidInput.exit_code(),
         clients: Clients {
             pi: skipped.clone(),
             gentle_shell: skipped.clone(),
-            hermes: skipped,
+            hermes: skipped.clone(),
+            token_bar: skipped.clone(),
+            opencode: skipped,
         },
     }
 }
@@ -233,6 +245,8 @@ fn build_report(clients: Clients) -> Report {
         clients.pi.status,
         clients.gentle_shell.status,
         clients.hermes.status,
+        clients.token_bar.status,
+        clients.opencode.status,
     ];
     let has_updated = statuses.contains(&Status::Updated);
     let has_failed = statuses.contains(&Status::Failed);
@@ -246,7 +260,7 @@ fn build_report(clients: Clients) -> Report {
         ReportResult::NoProfiles
     };
     Report {
-        schema: Schema::V1,
+        schema: Schema::V2,
         ok: result == ReportResult::Updated,
         result,
         exit_code: result.exit_code(),
@@ -526,6 +540,61 @@ fn update_auth_json(auth_path: &Path, token: &str) -> Result<(), Reason> {
     let mut credential = Map::new();
     credential.insert("type".to_string(), Value::String("api_key".to_string()));
     credential.insert("key".to_string(), Value::String(token.to_owned()));
+    data.insert(PROVIDER_ID.to_string(), Value::Object(credential));
+    let content =
+        serde_json::to_string_pretty(&Value::Object(data)).map_err(|_| Reason::InternalError)?;
+    atomic_write(auth_path, Zeroizing::new(content).as_bytes())
+}
+
+fn update_token_bar_credentials(credentials_path: &Path, token: &str) -> Result<(), Reason> {
+    let raw = read_optional_regular(credentials_path)?;
+    let mut data = match raw {
+        Some(raw) => parse_json_object(&raw, Reason::CorruptJson)?,
+        None => Map::new(),
+    };
+    if let Some(existing) = data.get(TOKEN_BAR_KEY) {
+        if !existing.is_string() {
+            return Err(Reason::CorruptJson);
+        }
+    }
+    data.insert(TOKEN_BAR_KEY.to_string(), Value::String(token.to_owned()));
+    let content =
+        serde_json::to_string_pretty(&Value::Object(data)).map_err(|_| Reason::InternalError)?;
+    atomic_write(credentials_path, Zeroizing::new(content).as_bytes())
+}
+
+fn update_opencode_auth_json(auth_path: &Path, token: &str) -> Result<(), Reason> {
+    let raw = read_optional_regular(auth_path)?;
+    let mut data = match raw {
+        Some(raw) => parse_json_object(&raw, Reason::CorruptJson)?,
+        None => Map::new(),
+    };
+    let credential = match data.get(PROVIDER_ID) {
+        Some(existing) => {
+            let object = existing.as_object().ok_or(Reason::CorruptJson)?;
+            if object.get("type").and_then(Value::as_str) != Some("api") {
+                return Err(Reason::CorruptJson);
+            }
+            if !object.get("key").is_some_and(Value::is_string) {
+                return Err(Reason::CorruptJson);
+            }
+            if let Some(metadata) = object.get("metadata") {
+                let metadata = metadata.as_object().ok_or(Reason::CorruptJson)?;
+                if metadata.values().any(|value| !value.is_string()) {
+                    return Err(Reason::CorruptJson);
+                }
+            }
+            let mut credential = object.clone();
+            credential.insert("key".to_string(), Value::String(token.to_owned()));
+            credential
+        }
+        None => {
+            let mut credential = Map::new();
+            credential.insert("type".to_string(), Value::String("api".to_string()));
+            credential.insert("key".to_string(), Value::String(token.to_owned()));
+            credential
+        }
+    };
     data.insert(PROVIDER_ID.to_string(), Value::Object(credential));
     let content =
         serde_json::to_string_pretty(&Value::Object(data)).map_err(|_| Reason::InternalError)?;
@@ -820,6 +889,36 @@ fn process_hermes(home: &Path, token: &str) -> ClientReport {
         atomic_write(&env_path, content.as_bytes())
     })();
     match result {
+        Ok(()) => updated(),
+        Err(reason) => failed(reason),
+    }
+}
+
+fn process_token_bar(home: &Path, token: &str) -> ClientReport {
+    let token_bar_dir = home.join(".config").join("token-bar");
+    let exists = match ensure_safe_profile_dir(&token_bar_dir, home) {
+        Ok(exists) => exists,
+        Err(reason) => return failed(reason),
+    };
+    if !exists {
+        return skipped(Reason::ProfileMissing);
+    }
+    match update_token_bar_credentials(&token_bar_dir.join("credentials.json"), token) {
+        Ok(()) => updated(),
+        Err(reason) => failed(reason),
+    }
+}
+
+fn process_opencode(home: &Path, token: &str) -> ClientReport {
+    let opencode_dir = home.join(".local").join("share").join("opencode");
+    let exists = match ensure_safe_profile_dir(&opencode_dir, home) {
+        Ok(exists) => exists,
+        Err(reason) => return failed(reason),
+    };
+    if !exists {
+        return skipped(Reason::ProfileMissing);
+    }
+    match update_opencode_auth_json(&opencode_dir.join("auth.json"), token) {
         Ok(()) => updated(),
         Err(reason) => failed(reason),
     }

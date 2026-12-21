@@ -613,7 +613,9 @@ fn updated_clients() -> Clients {
     Clients {
         pi: updated.clone(),
         gentle_shell: updated.clone(),
-        hermes: updated,
+        hermes: updated.clone(),
+        token_bar: updated.clone(),
+        opencode: updated,
     }
 }
 
@@ -622,7 +624,9 @@ fn skipped_clients(reason: Reason) -> Clients {
     Clients {
         pi: skipped.clone(),
         gentle_shell: skipped.clone(),
-        hermes: skipped,
+        hermes: skipped.clone(),
+        token_bar: skipped.clone(),
+        opencode: skipped,
     }
 }
 
@@ -713,6 +717,8 @@ fn initial_window_shows_six_devices_empty_account_prompt_and_no_online_claims() 
         assert!(!text.contains("Requiere confiar"));
         assert!(text.contains("over SSH"));
         assert!(text.contains("Legion"));
+        assert!(text.contains("Token Bar"));
+        assert!(text.contains("Pi, Gentle Shell, Hermes, Token Bar, and OpenCode"));
         assert!(!text.contains("online"));
         assert!(!text.contains("offline"));
         assert!(!text.contains("sk-fake"));
@@ -2079,6 +2085,8 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             pi: client(Status::Updated, Reason::Updated),
             gentle_shell: client(Status::Skipped, Reason::ProfileMissing),
             hermes: client(Status::Failed, Reason::CorruptEnv),
+            token_bar: client(Status::Failed, Reason::CorruptJson),
+            opencode: client(Status::Skipped, Reason::ProfileMissing),
         };
         let hexatron = device_result(
             DeviceId::Hexatron,
@@ -2104,6 +2112,8 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
                 pi: client(Status::Skipped, Reason::ProfileMissing),
                 gentle_shell: client(Status::Skipped, Reason::LinkedToMissingPi),
                 hermes: client(Status::Skipped, Reason::ProfileMissing),
+                token_bar: client(Status::Skipped, Reason::ProfileMissing),
+                opencode: client(Status::Skipped, Reason::ProfileMissing),
             },
         );
         let dispatch = Arc::new(FakeDispatch::new(make_report(
@@ -2133,47 +2143,58 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             .text()
             .to_lowercase()
             .contains("not full success"));
-        let headers: Vec<String> = (0..5)
+        let headers: Vec<String> = (0..7)
             .map(|col| grid_text(&app.results_grid, col, 0))
             .collect();
         assert_eq!(
             headers,
-            ["Device", "Pi", "Gentle Shell", "Hermes", "Device result"]
+            [
+                "Device",
+                "Pi",
+                "Gentle Shell",
+                "Hermes",
+                "Token Bar",
+                "OpenCode",
+                "Device result",
+            ]
         );
-        let hexatron_row: Vec<String> = (0..5)
+        let hexatron_row: Vec<String> = (0..7)
             .map(|col| grid_text(&app.results_grid, col, 1))
             .collect();
         assert!(hexatron_row[0].contains("Hexatron"));
         assert_eq!(hexatron_row[1], "Updated");
         assert_eq!(hexatron_row[2], "Skipped — profile missing");
         assert_eq!(hexatron_row[3], "Failed — corrupt .env");
-        assert_eq!(hexatron_row[4], "Partial — some clients skipped");
-        let windows_row: Vec<String> = (0..5)
+        assert_eq!(hexatron_row[4], "Failed — corrupt JSON");
+        assert_eq!(hexatron_row[5], "Skipped — profile missing");
+        assert_eq!(hexatron_row[6], "Partial — some clients skipped");
+        let windows_row: Vec<String> = (0..7)
             .map(|col| grid_text(&app.results_grid, col, 2))
             .collect();
-        assert_eq!(windows_row[1], "Skipped — not attempted");
-        assert_eq!(windows_row[2], "Skipped — not attempted");
-        assert_eq!(windows_row[3], "Skipped — not attempted");
-        assert_eq!(windows_row[4], "Failed — SSH failed");
-        let legion_row: Vec<String> = (0..5)
+        for column in 1..6 {
+            assert_eq!(windows_row[column], "Skipped — not attempted");
+        }
+        assert_eq!(windows_row[6], "Failed — SSH failed");
+        let legion_row: Vec<String> = (0..7)
             .map(|col| grid_text(&app.results_grid, col, 3))
             .collect();
         assert!(legion_row[0].contains("local update"));
-        assert_eq!(
-            &legion_row[1..],
-            ["Updated", "Updated", "Updated", "Updated"]
-        );
-        let unnamed_row: Vec<String> = (0..5)
+        assert_eq!(&legion_row[1..], &["Updated"; 6]);
+        let unnamed_row: Vec<String> = (0..7)
             .map(|col| grid_text(&app.results_grid, col, 4))
             .collect();
         assert!(unnamed_row[0].contains("Windows (.77) — 192.168.1.77"));
         assert!(!unnamed_row[0].contains("192.168.1.60"));
         assert_eq!(unnamed_row[2], "Skipped — linked Pi profile missing");
-        assert_eq!(unnamed_row[4], "No profiles found");
+        assert_eq!(unnamed_row[4], "Skipped — profile missing");
+        assert_eq!(unnamed_row[5], "Skipped — profile missing");
+        assert_eq!(unnamed_row[6], "No profiles found");
         let restart = app.result_restart.text().to_string();
         assert!(restart.contains(RESTART_ACTION));
         assert!(restart.to_lowercase().contains("restart"));
         assert!(restart.contains("Hermes gateway"));
+        assert!(restart.contains("Token Bar"));
+        assert!(restart.contains("OpenCode"));
         assert!(restart.to_lowercase().contains("new session"));
         let all_text = window_text(&app).to_lowercase();
         assert!(!all_text.contains("online"));
@@ -2188,6 +2209,8 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             pi: client(Status::Updated, Reason::Updated),
             gentle_shell: client(Status::Updated, Reason::SharedWithPi),
             hermes: client(Status::Updated, Reason::Updated),
+            token_bar: client(Status::Updated, Reason::Updated),
+            opencode: client(Status::Updated, Reason::Updated),
         };
         dispatch.set_report(make_report(
             FleetResult::Updated,
@@ -2211,6 +2234,10 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             grid_text(&app.results_grid, 2, 1),
             "Updated (shared with Pi profile)"
         );
+        assert!(app
+            .result_detail
+            .text()
+            .contains("Pi, Gentle Shell, Hermes, Token Bar, and OpenCode"));
     });
 }
 
@@ -2281,7 +2308,7 @@ fn dispatch_errors_invalid_input_failed_and_no_profiles_are_truthful_and_safe() 
         pump_until(|| !app.running(), "failed render");
         assert!(app.result_summary.text().contains("Failed"));
         assert!(!app.result_summary.text().contains("Complete"));
-        assert_eq!(grid_text(&app.results_grid, 4, 1), "Failed — SSH failed");
+        assert_eq!(grid_text(&app.results_grid, 6, 1), "Failed — SSH failed");
 
         dispatch.set_report(make_report(
             FleetResult::NoProfiles,
@@ -2474,9 +2501,35 @@ fn make_profiles(home: &Path, old: &str) {
         format!("OPENCODE_ZEN_API_KEY=keep-zen\nOPENCODE_GO_API_KEY={old}\nKEEP=1\n"),
     )
     .unwrap();
+    let token_bar = home.join(".config/token-bar/credentials.json");
+    fs::create_dir_all(token_bar.parent().unwrap()).unwrap();
+    fs::write(
+        &token_bar,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "theme": "dark",
+            "opencodeGoKey": old,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let opencode = home.join(".local/share/opencode/auth.json");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(
+        &opencode,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "anthropic": {"type": "api", "key": "keep-opencode"},
+            "opencode-go": {
+                "type": "api",
+                "key": old,
+                "metadata": {"account": "shared"},
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }
 
-fn key_for(home: &Path) -> (String, String, String) {
+fn key_for(home: &Path) -> (String, String, String, serde_json::Value, serde_json::Value) {
     let pi: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".pi/agent/auth.json")).unwrap())
             .unwrap();
@@ -2485,10 +2538,20 @@ fn key_for(home: &Path) -> (String, String, String) {
     )
     .unwrap();
     let hermes = fs::read_to_string(home.join(".hermes/.env")).unwrap();
+    let token_bar: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".config/token-bar/credentials.json")).unwrap(),
+    )
+    .unwrap();
+    let opencode: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".local/share/opencode/auth.json")).unwrap(),
+    )
+    .unwrap();
     (
         pi["opencode-go"]["key"].as_str().unwrap().to_string(),
         gentle["opencode-go"]["key"].as_str().unwrap().to_string(),
         hermes,
+        token_bar,
+        opencode,
     )
 }
 
@@ -2638,7 +2701,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
         let assert_six_updated = || {
             for (row, expected) in expected_device_cells.iter().enumerate() {
                 assert_eq!(grid_text(&app.results_grid, 0, row as i32 + 1), *expected);
-                for column in 1..5 {
+                for column in 1..7 {
                     assert_eq!(
                         grid_text(&app.results_grid, column, row as i32 + 1),
                         "Updated"
@@ -2685,11 +2748,25 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
             .collect();
         let assert_all_homes = |token: &str| {
             for home in &all_homes {
-                let (pi, gentle, hermes) = key_for(home);
+                let (pi, gentle, hermes, token_bar, opencode) = key_for(home);
                 assert_eq!(pi, token);
                 assert_eq!(gentle, token);
                 assert!(hermes.contains(&format!("OPENCODE_GO_API_KEY={token}\n")));
                 assert!(hermes.contains("OPENCODE_ZEN_API_KEY=keep-zen\n"));
+                assert_eq!(token_bar["theme"], "dark");
+                assert_eq!(token_bar["opencodeGoKey"], token);
+                assert_eq!(
+                    opencode["opencode-go"],
+                    serde_json::json!({
+                        "type": "api",
+                        "key": token,
+                        "metadata": {"account": "shared"},
+                    })
+                );
+                assert_eq!(
+                    opencode["anthropic"],
+                    serde_json::json!({"type": "api", "key": "keep-opencode"})
+                );
             }
         };
         assert_all_homes(TOKENS[0].1);
@@ -2745,20 +2822,24 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
         assert!(app.result_summary.text().contains("Complete"));
         let windows_home = ssh.lock().unwrap().homes["192.168.1.42"].clone();
         for home in [windows_home.clone(), local_home.clone()] {
-            let (pi, gentle, hermes) = key_for(&home);
+            let (pi, gentle, hermes, token_bar, opencode) = key_for(&home);
             assert_eq!(pi, TOKENS[0].1);
             assert_eq!(gentle, TOKENS[0].1);
             assert!(hermes.contains(&format!("OPENCODE_GO_API_KEY={}\n", TOKENS[0].1)));
+            assert_eq!(token_bar["opencodeGoKey"], TOKENS[0].1);
+            assert_eq!(opencode["opencode-go"]["key"], TOKENS[0].1);
         }
         for (address, _) in remote {
             if address == "192.168.1.42" {
                 continue;
             }
             let home = ssh.lock().unwrap().homes[address].clone();
-            let (pi, gentle, hermes) = key_for(&home);
+            let (pi, gentle, hermes, token_bar, opencode) = key_for(&home);
             assert_eq!(pi, TOKENS[1].1);
             assert_eq!(gentle, TOKENS[1].1);
             assert!(hermes.contains(&format!("OPENCODE_GO_API_KEY={}\n", TOKENS[1].1)));
+            assert_eq!(token_bar["opencodeGoKey"], TOKENS[1].1);
+            assert_eq!(opencode["opencode-go"]["key"], TOKENS[1].1);
         }
         let ssh = ssh.lock().unwrap();
         assert_eq!(ssh.calls.len(), 11);

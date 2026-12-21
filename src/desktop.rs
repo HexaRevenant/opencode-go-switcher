@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 pub const WINDOW_TITLE: &str = "OpenCode Go Switcher";
 pub const DESCRIPTION: &str = "La aplicación enviará la clave elegida por SSH a los equipos seleccionados. Requiere confiar en cada destino.";
-pub const RESTART_ACTION: &str = "After applying, restart Pi, Gentle Shell, Hermes, and any Hermes gateway, or open a new session, so they load the new credential.";
+pub const RESTART_ACTION: &str = "After applying, restart Pi, Gentle Shell, Hermes, Token Bar, and OpenCode, including any Hermes gateway, or open a new session, so they load the new credential.";
 
 const KEYRING_LOCKED: &str =
     "Secret Service keyring is locked. Unlock your keyring, then click Retry.";
@@ -36,7 +36,15 @@ const TOKEN_RULE: &str =
 const NAME_RULE: &str = "Account name was not saved: use 1-200 characters without control or direction-override characters.";
 const DUPLICATE_NAME_RULE: &str =
     "That name is already used by another account. Choose a unique name.";
-const HEADERS: [&str; 5] = ["Device", "Pi", "Gentle Shell", "Hermes", "Device result"];
+const HEADERS: [&str; 7] = [
+    "Device",
+    "Pi",
+    "Gentle Shell",
+    "Hermes",
+    "Token Bar",
+    "OpenCode",
+    "Device result",
+];
 const EMPTY_ACCOUNTS_PROMPT: &str =
     "No saved accounts yet. Use the Add account form above: enter a name and token, then click Add account.";
 const ADD_MISSING_NAME_PROMPT: &str = "Enter a name for the new account.";
@@ -354,7 +362,8 @@ fn build_widgets() -> Widgets {
     title.set_markup("<span size='x-large' weight='bold'>OpenCode Go Switcher</span>");
     title.set_xalign(0.0);
     header.pack_start(&title, false, false, 0);
-    let subtitle = label("Switch the OpenCode Go key for Pi, Gentle Shell, and Hermes.");
+    let subtitle =
+        label("Switch the OpenCode Go key for Pi, Gentle Shell, Hermes, Token Bar, and OpenCode.");
     subtitle.set_valign(gtk::Align::Center);
     header.pack_start(&subtitle, true, true, 0);
     outer.pack_start(&header, false, false, 0);
@@ -2181,7 +2190,7 @@ fn render_report(
     let (title, detail) = match report.result {
         FleetResult::Updated => (
             "Complete — all selected clients updated",
-            "Every selected device updated Pi, Gentle Shell, and Hermes.",
+            "Every selected device updated Pi, Gentle Shell, Hermes, Token Bar, and OpenCode.",
         ),
         FleetResult::Partial => (
             "Partial — some selected devices or clients were not updated",
@@ -2227,6 +2236,8 @@ fn render_report(
             &device.clients.pi,
             &device.clients.gentle_shell,
             &device.clients.hermes,
+            &device.clients.token_bar,
+            &device.clients.opencode,
         ];
         for (column, client) in clients.iter().enumerate() {
             let cell = cell_label(&client_cell(client), 12);
@@ -2237,7 +2248,7 @@ fn render_report(
         let result_cell = cell_label(&device_result_cell(device), 14);
         widgets
             .results_grid
-            .attach(&result_cell, 4, row_index, 1, 1);
+            .attach(&result_cell, 6, row_index, 1, 1);
     }
     widgets.results_grid.show_all();
     widgets.result_restart.set_text(RESTART_ACTION);
