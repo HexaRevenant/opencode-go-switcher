@@ -15,8 +15,9 @@ use opencode_go_switcher::fleet::{
 };
 use opencode_go_switcher::receiver::{self, ClientReport, Clients, Reason, Status};
 use opencode_go_switcher::store::{
-    slot_attributes, KeyringBackend, KeyringError, SecretServiceStore, Slot, TokenStore,
-    SECRET_SCHEMA_NAME,
+    default_account_name, normalize_account_name, slot_attributes, KeyringBackend, KeyringError,
+    KeyringItem, NameProblem, SecretServiceStore, Slot, StoredAccount, TokenStore,
+    ACCOUNT_NAME_MAX_CHARS, SECRET_SCHEMA_NAME,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -184,13 +185,24 @@ impl Drop for WindowGuard {
     }
 }
 
+#[derive(Clone)]
+struct FakeAccount {
+    name: String,
+    token: String,
+}
+
 #[derive(Default)]
 struct FakeStoreState {
     values: BTreeMap<Slot, String>,
+    accounts: BTreeMap<String, FakeAccount>,
     load_failure: Option<KeyringError>,
     save_failure: Option<KeyringError>,
     load_calls: Vec<Slot>,
     save_attempts: Vec<(Slot, String)>,
+    load_accounts_calls: usize,
+    create_attempts: Vec<(String, String)>,
+    update_attempts: Vec<(String, String)>,
+    rename_attempts: Vec<(String, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -206,26 +218,65 @@ impl FakeStore {
     fn with_values(values: &[(Slot, &str)]) -> Self {
         let store = Self::default();
         for (slot, value) in values {
-            store
-                .state
-                .lock()
-                .unwrap()
-                .values
-                .insert(*slot, (*value).to_string());
+            let mut state = store.state.lock().unwrap();
+            state.values.insert(*slot, (*value).to_string());
+            state.accounts.insert(
+                slot.as_str().to_string(),
+                FakeAccount {
+                    name: default_account_name(slot.as_str()),
+                    token: (*value).to_string(),
+                },
+            );
         }
         store
     }
 
-    fn values(&self) -> BTreeMap<Slot, String> {
-        self.state.lock().unwrap().values.clone()
-    }
-
-    fn load_calls(&self) -> Vec<Slot> {
-        self.state.lock().unwrap().load_calls.clone()
+    fn insert_account(&self, slot: &str, name: &str, token: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.accounts.insert(
+            slot.to_string(),
+            FakeAccount {
+                name: name.to_string(),
+                token: token.to_string(),
+            },
+        );
+        if let Some(slot) = Slot::parse(slot) {
+            state.values.insert(slot, token.to_string());
+        }
     }
 
     fn save_attempts(&self) -> Vec<(Slot, String)> {
         self.state.lock().unwrap().save_attempts.clone()
+    }
+
+    fn load_accounts_calls(&self) -> usize {
+        self.state.lock().unwrap().load_accounts_calls
+    }
+
+    fn create_attempts(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().create_attempts.clone()
+    }
+
+    fn update_attempts(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().update_attempts.clone()
+    }
+
+    fn rename_attempts(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().rename_attempts.clone()
+    }
+
+    fn total_write_attempts(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.create_attempts.len() + state.update_attempts.len() + state.rename_attempts.len()
+    }
+
+    fn account_entry(&self, slot: &str) -> Option<(String, String)> {
+        self.state
+            .lock()
+            .unwrap()
+            .accounts
+            .get(slot)
+            .map(|account| (account.name.clone(), account.token.clone()))
     }
 
     fn set_load_failure(&self, failure: Option<KeyringError>) {
@@ -257,6 +308,108 @@ impl TokenStore for FakeStore {
             return Err(failure);
         }
         state.values.insert(slot, token.to_string());
+        state.accounts.insert(
+            slot.as_str().to_string(),
+            FakeAccount {
+                name: default_account_name(slot.as_str()),
+                token: token.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    fn load_accounts(&mut self) -> Result<Vec<StoredAccount>, KeyringError> {
+        let mut state = self.state.lock().unwrap();
+        state.load_accounts_calls += 1;
+        if let Some(failure) = state.load_failure {
+            return Err(failure);
+        }
+        let mut accounts: Vec<StoredAccount> = state
+            .accounts
+            .iter()
+            .map(|(slot, account)| StoredAccount {
+                slot: slot.clone(),
+                name: account.name.clone(),
+                token: Some(Zeroizing::new(account.token.clone())),
+            })
+            .collect();
+        for slot in Slot::ALL {
+            let id = slot.as_str();
+            if !accounts.iter().any(|account| account.slot == id) {
+                accounts.push(StoredAccount {
+                    slot: id.to_string(),
+                    name: default_account_name(id),
+                    token: None,
+                });
+            }
+        }
+        accounts.sort_by(|left, right| {
+            let rank = |slot: &str| match slot {
+                "A" => 0,
+                "B" => 1,
+                _ => 2,
+            };
+            (rank(&left.slot), &left.slot).cmp(&(rank(&right.slot), &right.slot))
+        });
+        Ok(accounts)
+    }
+
+    fn create_account(&mut self, name: &str, token: &str) -> Result<String, KeyringError> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .create_attempts
+            .push((name.to_string(), token.to_string()));
+        if let Some(failure) = state.save_failure {
+            return Err(failure);
+        }
+        let mut index = state.accounts.len();
+        let slot = loop {
+            let candidate = format!("u-{}", index);
+            if !state.accounts.contains_key(&candidate) {
+                break candidate;
+            }
+            index += 1;
+        };
+        state.accounts.insert(
+            slot.clone(),
+            FakeAccount {
+                name: name.to_string(),
+                token: token.to_string(),
+            },
+        );
+        Ok(slot)
+    }
+
+    fn update_account_token(&mut self, slot: &str, token: &str) -> Result<(), KeyringError> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .update_attempts
+            .push((slot.to_string(), token.to_string()));
+        if let Some(failure) = state.save_failure {
+            return Err(failure);
+        }
+        let Some(account) = state.accounts.get_mut(slot) else {
+            return Err(KeyringError::Failed);
+        };
+        account.token = token.to_string();
+        if let Some(slot) = Slot::parse(slot) {
+            state.values.insert(slot, token.to_string());
+        }
+        Ok(())
+    }
+
+    fn rename_account(&mut self, slot: &str, name: &str) -> Result<(), KeyringError> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .rename_attempts
+            .push((slot.to_string(), name.to_string()));
+        if let Some(failure) = state.save_failure {
+            return Err(failure);
+        }
+        let Some(account) = state.accounts.get_mut(slot) else {
+            return Err(KeyringError::Failed);
+        };
+        account.name = name.to_string();
         Ok(())
     }
 }
@@ -536,13 +689,17 @@ fn initial_window_shows_six_devices_slots_and_no_online_claims() {
 
         assert!(!gtk::prelude::EntryExt::is_visible(&app.token_entry));
         assert_eq!(app.token_entry.input_purpose(), gtk::InputPurpose::Password);
+        assert_eq!(app.account_slots(), vec!["A", "B"]);
+        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
         assert_eq!(
-            app.slot_radios.keys().copied().collect::<Vec<_>>(),
-            [Slot::A, Slot::B]
+            app.account_state_label("A").unwrap().text().as_str(),
+            "Empty"
         );
-        assert_eq!(app.slot_state_labels[&Slot::A].text().as_str(), "Empty");
-        assert_eq!(app.slot_state_labels[&Slot::B].text().as_str(), "Empty");
-        assert_eq!(app.apply_button.label().as_deref(), Some("Apply slot A…"));
+        assert_eq!(
+            app.account_state_label("B").unwrap().text().as_str(),
+            "Empty"
+        );
+        assert_eq!(app.apply_button.label().as_deref(), Some("Apply Slot A…"));
         assert!(!app.apply_button.is_sensitive());
         assert!(app
             .apply_hint
@@ -554,8 +711,12 @@ fn initial_window_shows_six_devices_slots_and_no_online_claims() {
         assert!(!app.select_all_check.is_active());
 
         let mut widgets: Vec<gtk::Widget> = vec![
+            app.new_name_entry.clone().upcast(),
             app.token_entry.clone().upcast(),
-            app.save_button.clone().upcast(),
+            app.add_button.clone().upcast(),
+            app.update_button.clone().upcast(),
+            app.rename_entry.clone().upcast(),
+            app.rename_button.clone().upcast(),
             app.apply_button.clone().upcast(),
             app.select_all_check.clone().upcast(),
             app.retry_button.clone().upcast(),
@@ -571,9 +732,9 @@ fn initial_window_shows_six_devices_slots_and_no_online_claims() {
                 .map(|widget| widget.clone().upcast::<gtk::Widget>()),
         );
         widgets.extend(
-            app.slot_radios
-                .values()
-                .map(|widget| widget.clone().upcast::<gtk::Widget>()),
+            app.account_radio_widgets()
+                .into_iter()
+                .map(|widget| widget.upcast::<gtk::Widget>()),
         );
         for widget in widgets {
             let accessible = widget.accessible().expect("accessible object");
@@ -581,10 +742,11 @@ fn initial_window_shows_six_devices_slots_and_no_online_claims() {
         }
         assert_eq!(app.username_entries.len(), 6);
 
-        app.slot_radios[&Slot::B].set_active(true);
+        app.account_radio("B").expect("B radio").set_active(true);
         drain_events();
-        assert_eq!(app.save_button.label().as_deref(), Some("Save to slot B"));
-        assert_eq!(app.apply_button.label().as_deref(), Some("Apply slot B…"));
+        assert_eq!(app.selected_account_name().as_deref(), Some("Slot B"));
+        assert_eq!(app.apply_button.label().as_deref(), Some("Apply Slot B…"));
+        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
     });
 }
 
@@ -600,68 +762,103 @@ fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
 
         let token_a = TOKENS[0].1;
         let token_b = TOKENS[1].1;
+        app.new_name_entry.set_text("Primary");
         app.token_entry.set_text(token_a);
-        app.save_button.clicked();
+        app.add_button.clicked();
         drain_events();
-        assert_eq!(store.save_attempts(), vec![(Slot::A, token_a.to_string())]);
+        let primary_slot = app.selected_account_slot();
         assert_eq!(
-            store.values().get(&Slot::A).map(String::as_str),
-            Some(token_a)
+            store.create_attempts(),
+            vec![("Primary".to_string(), token_a.to_string())]
+        );
+        assert_eq!(
+            store.account_entry(&primary_slot),
+            Some(("Primary".to_string(), token_a.to_string()))
         );
         assert_eq!(app.token_entry.text().as_str(), "");
+        assert_eq!(app.new_name_entry.text().as_str(), "");
         assert_eq!(
-            app.slot_state_labels[&Slot::A].text().as_str(),
+            app.account_state_label(&primary_slot)
+                .unwrap()
+                .text()
+                .as_str(),
             "Saved in keyring"
         );
         let feedback = app.feedback_label.text();
-        assert!(feedback.contains("Token saved to slot A"));
+        assert!(feedback.contains("Primary"));
+        assert!(feedback.contains("saved in the keyring"));
         assert!(feedback.contains("not been applied"));
         assert!(!window_text(&app).contains(token_a));
 
         let replacement = "sk-fake-slot-A2";
         app.token_entry.set_text(replacement);
-        app.save_button.clicked();
+        app.update_button.clicked();
         drain_events();
         assert_eq!(
-            store.values().get(&Slot::A).map(String::as_str),
-            Some(replacement)
+            store.update_attempts(),
+            vec![(primary_slot.clone(), replacement.to_string())]
+        );
+        assert_eq!(
+            store.account_entry(&primary_slot),
+            Some(("Primary".to_string(), replacement.to_string()))
         );
         assert_eq!(app.token_entry.text().as_str(), "");
         assert!(!window_text(&app).contains(replacement));
 
-        app.slot_radios[&Slot::B].set_active(true);
-        drain_events();
+        app.new_name_entry.set_text("Backup");
         app.token_entry.set_text(token_b);
-        app.save_button.clicked();
+        app.add_button.clicked();
         drain_events();
+        let backup_slot = app.selected_account_slot();
+        assert_ne!(backup_slot, primary_slot);
         assert_eq!(
-            store.values().get(&Slot::B).map(String::as_str),
-            Some(token_b)
+            store.account_entry(&backup_slot),
+            Some(("Backup".to_string(), token_b.to_string()))
         );
         assert_eq!(app.token_entry.text().as_str(), "");
-        assert!(app.slot_state_labels[&Slot::B].text().contains("Saved"));
+        assert_eq!(app.new_name_entry.text().as_str(), "");
+        assert!(app
+            .account_state_label(&backup_slot)
+            .unwrap()
+            .text()
+            .contains("Saved"));
         assert!(dispatch.calls().is_empty());
 
-        let attempts_before = store.save_attempts().len();
-        for bad in ["", "bad token", &format!("sk-{}", "a".repeat(513)), "sk-ñ"] {
-            app.token_entry.set_text(bad);
-            app.save_button.clicked();
+        let attempts_before = store.total_write_attempts();
+        for bad in [
+            "".to_string(),
+            "bad token".to_string(),
+            format!("sk-{}", "a".repeat(513)),
+            "sk-ñ".to_string(),
+        ] {
+            app.token_entry.set_text(&bad);
+            app.update_button.clicked();
             drain_events();
-            assert_eq!(store.save_attempts().len(), attempts_before, "bad={bad:?}");
+            assert_eq!(store.total_write_attempts(), attempts_before, "bad={bad:?}");
             assert_eq!(app.token_entry.text().as_str(), "");
             assert!(app.feedback_label.text().contains("not saved"));
             if !bad.is_empty() {
-                assert!(!window_text(&app).contains(bad));
+                assert!(!window_text(&app).contains(&bad));
             }
         }
 
-        let _ = &app;
         drop(_window_guard);
         let app2 = make_app(store.clone(), Arc::new(FakeDispatch::default()));
         let _window_guard2 = WindowGuard(app2.window.clone());
         show_app(&app2);
-        assert!(app2.slot_state_labels[&Slot::A].text().contains("Saved"));
-        assert!(app2.slot_state_labels[&Slot::B].text().contains("Saved"));
+        let names = app2.account_names();
+        assert!(names.contains(&"Primary".to_string()));
+        assert!(names.contains(&"Backup".to_string()));
+        assert!(app2
+            .account_state_label(&primary_slot)
+            .unwrap()
+            .text()
+            .contains("Saved"));
+        assert!(app2
+            .account_state_label(&backup_slot)
+            .unwrap()
+            .text()
+            .contains("Saved"));
         let joined2 = window_text(&app2);
         for secret in [token_a, replacement, token_b] {
             assert!(!joined2.contains(secret));
@@ -669,14 +866,23 @@ fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
     });
 }
 
+#[derive(Clone)]
+struct FakeBackendEntry {
+    label: String,
+    secret: String,
+}
+
 struct FakeBackendState {
-    entries: BTreeMap<(String, String, String), String>,
+    entries: BTreeMap<(String, String), FakeBackendEntry>,
     find_calls: Vec<Vec<(String, String)>>,
+    list_calls: Vec<Vec<(String, String)>>,
     store_calls: Vec<(String, Vec<(String, String)>, String, bool)>,
+    label_calls: Vec<(Vec<(String, String)>, String)>,
     find_override: Option<Vec<String>>,
     find_raw_override: Option<Vec<Vec<u8>>>,
     find_error: Option<KeyringError>,
     store_error: Option<KeyringError>,
+    label_error: Option<KeyringError>,
 }
 
 #[derive(Clone)]
@@ -690,26 +896,31 @@ impl FakeBackend {
             state: Arc::new(Mutex::new(FakeBackendState {
                 entries: BTreeMap::new(),
                 find_calls: Vec::new(),
+                list_calls: Vec::new(),
                 store_calls: Vec::new(),
+                label_calls: Vec::new(),
                 find_override: None,
                 find_raw_override: None,
                 find_error: None,
                 store_error: None,
+                label_error: None,
             })),
         }
     }
 
+    fn insert_entry(&self, schema: &str, slot: &str, label: &str, secret: &str) {
+        self.state.lock().unwrap().entries.insert(
+            (schema.to_string(), slot.to_string()),
+            FakeBackendEntry {
+                label: label.to_string(),
+                secret: secret.to_string(),
+            },
+        );
+    }
+
     fn with_entry(slot: Slot, secret: &str) -> Self {
         let backend = Self::new();
-        let attributes = slot_attributes(slot);
-        backend.state.lock().unwrap().entries.insert(
-            (
-                attributes[0].1.to_string(),
-                attributes[1].0.to_string(),
-                attributes[1].1.to_string(),
-            ),
-            secret.to_string(),
-        );
+        backend.insert_entry(SECRET_SCHEMA_NAME, slot.as_str(), slot.label(), secret);
         backend
     }
 
@@ -729,23 +940,50 @@ impl FakeBackend {
         self.state.lock().unwrap().store_error = error;
     }
 
+    fn set_label_error(&self, error: Option<KeyringError>) {
+        self.state.lock().unwrap().label_error = error;
+    }
+
     fn find_calls(&self) -> Vec<Vec<(String, String)>> {
         self.state.lock().unwrap().find_calls.clone()
+    }
+
+    fn list_calls(&self) -> Vec<Vec<(String, String)>> {
+        self.state.lock().unwrap().list_calls.clone()
     }
 
     fn store_calls(&self) -> Vec<(String, Vec<(String, String)>, String, bool)> {
         self.state.lock().unwrap().store_calls.clone()
     }
 
-    fn entries(&self) -> BTreeMap<(String, String, String), String> {
-        self.state.lock().unwrap().entries.clone()
+    fn label_calls(&self) -> Vec<(Vec<(String, String)>, String)> {
+        self.state.lock().unwrap().label_calls.clone()
+    }
+
+    fn entries(&self) -> BTreeMap<(String, String), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.secret.clone()))
+            .collect()
+    }
+
+    fn label_of(&self, schema: &str, slot: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&(schema.to_string(), slot.to_string()))
+            .map(|entry| entry.label.clone())
     }
 }
 
 impl KeyringBackend for FakeBackend {
     fn find_secrets(
         &mut self,
-        attributes: &[(&'static str, &'static str)],
+        attributes: &[(&'static str, &str)],
     ) -> Result<Vec<Zeroizing<Vec<u8>>>, KeyringError> {
         let mut state = self.state.lock().unwrap();
         let pairs: Vec<(String, String)> = attributes
@@ -768,18 +1006,28 @@ impl KeyringBackend for FakeBackend {
                 .map(|value| Zeroizing::new(value.as_bytes().to_vec()))
                 .collect());
         }
-        let key = (pairs[0].1.clone(), pairs[1].0.clone(), pairs[1].1.clone());
-        Ok(state
-            .entries
-            .get(&key)
-            .map(|value| vec![Zeroizing::new(value.as_bytes().to_vec())])
-            .unwrap_or_default())
+        let schema = pairs
+            .iter()
+            .find(|(key, _)| key == "xdg:schema")
+            .map(|(_, value)| value.clone());
+        let slot = pairs
+            .iter()
+            .find(|(key, _)| key == "slot")
+            .map(|(_, value)| value.clone());
+        Ok(match (schema, slot) {
+            (Some(schema), Some(slot)) => state
+                .entries
+                .get(&(schema, slot))
+                .map(|entry| vec![Zeroizing::new(entry.secret.as_bytes().to_vec())])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        })
     }
 
     fn store_secret(
         &mut self,
         label: &str,
-        attributes: &[(&'static str, &'static str)],
+        attributes: &[(&'static str, &str)],
         secret: &[u8],
         replace: bool,
     ) -> Result<(), KeyringError> {
@@ -798,11 +1046,91 @@ impl KeyringBackend for FakeBackend {
         if let Some(error) = state.store_error {
             return Err(error);
         }
-        let key = (pairs[0].1.clone(), pairs[1].0.clone(), pairs[1].1.clone());
+        let schema = pairs
+            .iter()
+            .find(|(key, _)| key == "xdg:schema")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        let slot = pairs
+            .iter()
+            .find(|(key, _)| key == "slot")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        let key = (schema, slot);
         if !replace && state.entries.contains_key(&key) {
             return Err(KeyringError::Failed);
         }
-        state.entries.insert(key, secret_text);
+        state.entries.insert(
+            key,
+            FakeBackendEntry {
+                label: label.to_string(),
+                secret: secret_text,
+            },
+        );
+        Ok(())
+    }
+
+    fn list_items(
+        &mut self,
+        attributes: &[(&'static str, &str)],
+    ) -> Result<Vec<KeyringItem>, KeyringError> {
+        let mut state = self.state.lock().unwrap();
+        let pairs: Vec<(String, String)> = attributes
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        state.list_calls.push(pairs.clone());
+        if let Some(error) = state.find_error {
+            return Err(error);
+        }
+        let mut items = Vec::new();
+        for ((schema, slot), entry) in &state.entries {
+            let entry_attrs = vec![
+                ("xdg:schema".to_string(), schema.clone()),
+                ("slot".to_string(), slot.clone()),
+            ];
+            let matches = pairs
+                .iter()
+                .all(|(key, value)| entry_attrs.iter().any(|(k, v)| k == key && v == value));
+            if matches {
+                items.push(KeyringItem {
+                    label: entry.label.clone(),
+                    attributes: entry_attrs,
+                    secret: Zeroizing::new(entry.secret.as_bytes().to_vec()),
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    fn set_label(
+        &mut self,
+        attributes: &[(&'static str, &str)],
+        label: &str,
+    ) -> Result<(), KeyringError> {
+        let mut state = self.state.lock().unwrap();
+        let pairs: Vec<(String, String)> = attributes
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        state.label_calls.push((pairs.clone(), label.to_string()));
+        if let Some(error) = state.label_error {
+            return Err(error);
+        }
+        let schema = pairs
+            .iter()
+            .find(|(key, _)| key == "xdg:schema")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        let slot = pairs
+            .iter()
+            .find(|(key, _)| key == "slot")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        let Some(entry) = state.entries.get_mut(&(schema, slot)) else {
+            return Err(KeyringError::Failed);
+        };
+        entry.label = label.to_string();
         Ok(())
     }
 }
@@ -1008,27 +1336,32 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         assert!(message.contains("Retry"));
         assert!(gtk::prelude::WidgetExt::is_visible(&app.keyring_message));
         assert!(gtk::prelude::WidgetExt::is_visible(&app.retry_button));
-        assert!(!app.save_button.is_sensitive());
+        assert!(!app.add_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
         assert!(!app.token_entry.is_sensitive());
         assert!(!app.apply_button.is_sensitive());
         assert!(!window_text(&app).contains(TOKENS[0].1));
         assert_eq!(
-            app.slot_state_labels[&Slot::A].text().as_str(),
+            app.account_state_label("A").unwrap().text().as_str(),
             "Not loaded"
         );
-        assert_eq!(store.load_calls(), vec![Slot::A]);
+        assert_eq!(store.load_accounts_calls(), 1);
 
         store.set_load_failure(None);
         app.retry_button.clicked();
         drain_events();
         assert_eq!(
-            app.slot_state_labels[&Slot::A].text().as_str(),
+            app.account_state_label("A").unwrap().text().as_str(),
             "Saved in keyring"
         );
-        assert_eq!(app.slot_state_labels[&Slot::B].text().as_str(), "Empty");
+        assert_eq!(
+            app.account_state_label("B").unwrap().text().as_str(),
+            "Empty"
+        );
         assert!(!gtk::prelude::WidgetExt::is_visible(&app.keyring_message));
         assert!(!gtk::prelude::WidgetExt::is_visible(&app.retry_button));
-        assert!(app.save_button.is_sensitive());
+        assert!(app.add_button.is_sensitive());
         assert!(app.token_entry.is_sensitive());
         drop(_window_guard);
 
@@ -1059,17 +1392,12 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         drop(_window_guard_failed);
 
         let bad_store = FakeStore::new();
-        bad_store
-            .state
-            .lock()
-            .unwrap()
-            .values
-            .insert(Slot::A, "not a valid token private".to_string());
+        bad_store.insert_account("A", "Slot A", "not a valid token private");
         let app3 = make_app(bad_store, Arc::new(FakeDispatch::default()));
         let _window_guard3 = WindowGuard(app3.window.clone());
         show_app(&app3);
         assert_eq!(
-            app3.slot_state_labels[&Slot::A].text().as_str(),
+            app3.account_state_label("A").unwrap().text().as_str(),
             "Invalid stored value"
         );
         assert!(app3
@@ -1078,7 +1406,8 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
             .to_lowercase()
             .contains("invalid"));
         assert!(!window_text(&app3).contains("not a valid token private"));
-        assert!(app3.save_button.is_sensitive());
+        assert!(app3.add_button.is_sensitive());
+        assert!(app3.update_button.is_sensitive());
         app3.select_all_check.clicked();
         drain_events();
         assert!(!app3.apply_button.is_sensitive());
@@ -1089,6 +1418,15 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         app3.apply_button.clicked();
         drain_events();
         assert!(app3.confirm_dialog().is_none());
+        app3.token_entry.set_text("sk-fake-repaired");
+        app3.update_button.clicked();
+        drain_events();
+        assert_eq!(
+            app3.account_state_label("A").unwrap().text().as_str(),
+            "Saved in keyring"
+        );
+        assert!(app3.apply_button.is_sensitive());
+        assert!(!window_text(&app3).contains("not a valid token private"));
         drop(_window_guard3);
 
         let fail_store = FakeStore::new();
@@ -1096,33 +1434,42 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         let app4 = make_app(fail_store.clone(), Arc::new(FakeDispatch::default()));
         let _window_guard4 = WindowGuard(app4.window.clone());
         show_app(&app4);
-        app4.slot_radios[&Slot::B].set_active(true);
-        drain_events();
+        app4.new_name_entry.set_text("Backup");
         app4.token_entry.set_text(TOKENS[1].1);
-        app4.save_button.clicked();
+        app4.add_button.clicked();
         drain_events();
         assert_eq!(
-            fail_store.save_attempts(),
-            vec![(Slot::B, TOKENS[1].1.to_string())]
+            fail_store.create_attempts(),
+            vec![("Backup".to_string(), TOKENS[1].1.to_string())]
         );
-        assert!(fail_store.values().is_empty());
+        assert!(fail_store.account_entry("A").is_none());
+        assert!(fail_store.account_entry("B").is_none());
+        assert_eq!(app4.account_slots(), vec!["A", "B"]);
         assert_eq!(app4.token_entry.text().as_str(), "");
         let joined = window_text(&app4);
         assert!(!joined.contains(TOKENS[1].1));
         assert!(!joined.contains("private"));
         assert!(!joined.contains("RuntimeError"));
-        assert!(app4.feedback_label.text().contains("not saved to slot B"));
-        assert_eq!(app4.slot_state_labels[&Slot::B].text().as_str(), "Empty");
-        fail_store.set_save_failure(None);
-        app4.token_entry.set_text(TOKENS[1].1);
-        app4.save_button.clicked();
-        drain_events();
+        assert!(app4.feedback_label.text().contains("not saved"));
         assert_eq!(
-            fail_store.values().get(&Slot::B).map(String::as_str),
-            Some(TOKENS[1].1)
+            app4.account_state_label("A").unwrap().text().as_str(),
+            "Empty"
+        );
+        fail_store.set_save_failure(None);
+        app4.new_name_entry.set_text("Backup");
+        app4.token_entry.set_text(TOKENS[1].1);
+        app4.add_button.clicked();
+        drain_events();
+        let backup_slot = app4.selected_account_slot();
+        assert_eq!(
+            fail_store.account_entry(&backup_slot).map(|entry| entry.1),
+            Some(TOKENS[1].1.to_string())
         );
         assert_eq!(
-            app4.slot_state_labels[&Slot::B].text().as_str(),
+            app4.account_state_label(&backup_slot)
+                .unwrap()
+                .text()
+                .as_str(),
             "Saved in keyring"
         );
     });
@@ -1153,7 +1500,7 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         assert!(app
             .apply_hint
             .text()
-            .contains("Ready to apply slot A to 2 selected device(s)"));
+            .contains("Ready to apply \"Slot A\" to 2 selected device(s)"));
         assert_eq!(dispatch.call_count(), 0);
 
         app.apply_button.clicked();
@@ -1164,7 +1511,7 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("slot A"));
+        assert!(joined.contains("Slot A"));
         assert!(joined.contains("Hexatron — 192.168.1.31"));
         assert!(joined.contains("Windows — 192.168.1.42"));
         assert!(joined.contains("alice"));
@@ -1227,7 +1574,7 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         app.apply_button.clicked();
         drain_events();
         let _dialog = app.confirm_dialog().expect("confirmation dialog");
-        app.slot_radios[&Slot::B].set_active(true);
+        app.account_radio("B").expect("B radio").set_active(true);
         drain_events();
         _dialog.response(gtk::ResponseType::Ok);
         drain_events();
@@ -1259,7 +1606,7 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_empty_slot_guard
         assert!(app
             .apply_hint
             .text()
-            .contains("Ready to apply slot A to 6 selected device(s)"));
+            .contains("Ready to apply \"Slot A\" to 6 selected device(s)"));
         app.username_entries[&DeviceId::Unnamed].set_text("carol");
         app.username_entries[&DeviceId::MacBookNeo].set_text("dave");
         app.apply_button.clicked();
@@ -1323,7 +1670,7 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_empty_slot_guard
         app.username_entries[&DeviceId::Hexatron].set_text("unused");
         app.username_entries[&DeviceId::Windows].set_text("bob");
         drain_events();
-        app.slot_radios[&Slot::B].set_active(true);
+        app.account_radio("B").expect("B radio").set_active(true);
         drain_events();
         app.apply_button.clicked();
         drain_events();
@@ -1331,7 +1678,7 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_empty_slot_guard
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("slot B"));
+        assert!(joined.contains("Slot B"));
         assert!(joined.contains("Windows — 192.168.1.42"));
         assert!(joined.contains("Windows (.77) — 192.168.1.77"));
         assert!(!joined.contains("MacBook Neo"));
@@ -1370,14 +1717,17 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_empty_slot_guard
         );
         let _empty_guard = WindowGuard(empty_app.window.clone());
         show_app(&empty_app);
-        empty_app.slot_radios[&Slot::B].set_active(true);
+        empty_app
+            .account_radio("B")
+            .expect("B radio")
+            .set_active(true);
         empty_app.select_all_check.clicked();
         drain_events();
         assert!(!empty_app.apply_button.is_sensitive());
         assert!(empty_app
             .apply_hint
             .text()
-            .contains("Save a token to the selected slot first"));
+            .contains("Save a token to the selected account first"));
         empty_app.apply_button.clicked();
         drain_events();
         assert!(empty_app.confirm_dialog().is_none());
@@ -1658,8 +2008,12 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         assert!(app.running());
         for widget in [
             app.apply_button.clone().upcast::<gtk::Widget>(),
-            app.save_button.clone().upcast(),
+            app.add_button.clone().upcast(),
+            app.update_button.clone().upcast(),
+            app.rename_button.clone().upcast(),
+            app.new_name_entry.clone().upcast(),
             app.token_entry.clone().upcast(),
+            app.rename_entry.clone().upcast(),
             app.select_all_check.clone().upcast(),
         ] {
             assert!(!widget.is_sensitive());
@@ -1670,7 +2024,7 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         for entry in app.username_entries.values() {
             assert!(!entry.is_sensitive());
         }
-        for radio in app.slot_radios.values() {
+        for radio in app.account_radio_widgets() {
             assert!(!radio.is_sensitive());
         }
         assert!(app
@@ -1689,19 +2043,22 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         );
 
         app.apply_button.clicked();
-        app.save_button.clicked();
+        app.add_button.clicked();
+        app.update_button.clicked();
+        app.rename_button.clicked();
         app.select_all_check.clicked();
         app.device_checks[&DeviceId::MacMini].set_active(true);
-        app.slot_radios[&Slot::B].set_active(true);
+        app.account_radio("B").expect("B radio").set_active(true);
         app.username_entries[&DeviceId::Windows].set_text("mallory");
         drain_events();
         assert_eq!(dispatch.call_count(), 1);
         assert!(store.save_attempts().is_empty());
+        assert_eq!(store.total_write_attempts(), 0);
         assert!(app.confirm_dialog().is_none());
         assert!(!app.device_checks[&DeviceId::MacMini].is_active());
         assert!(app.device_checks[&DeviceId::Hexatron].is_active());
         assert!(app.device_checks[&DeviceId::Windows].is_active());
-        assert!(app.slot_radios[&Slot::A].is_active());
+        assert!(app.account_radio("A").expect("A radio").is_active());
         assert_eq!(
             app.username_entries[&DeviceId::Windows].text().as_str(),
             "alice"
@@ -1909,7 +2266,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         assert!(app
             .apply_hint
             .text()
-            .contains("Ready to apply slot A to 6 selected device(s)"));
+            .contains("Ready to apply \"Slot A\" to 6 selected device(s)"));
         app.apply_button.clicked();
         drain_events();
         let dialog = app.confirm_dialog().expect("dialog");
@@ -1997,7 +2354,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         };
         assert_all_homes(TOKENS[0].1);
 
-        app.slot_radios[&Slot::B].set_active(true);
+        app.account_radio("B").expect("B radio").set_active(true);
         drain_events();
         app.apply_button.clicked();
         drain_events();
@@ -2005,7 +2362,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("slot B"));
+        assert!(joined.contains("Slot B"));
         for target in [
             "Hexatron — 192.168.1.31",
             "Windows — 192.168.1.42",
@@ -2023,7 +2380,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         assert_eq!(ssh.lock().unwrap().calls.len(), 10);
         assert_all_homes(TOKENS[1].1);
 
-        app.slot_radios[&Slot::A].set_active(true);
+        app.account_radio("A").expect("A radio").set_active(true);
         app.select_all_check.clicked();
         drain_events();
         assert!(app.device_checks.values().all(|check| !check.is_active()));
@@ -2036,7 +2393,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("slot A"));
+        assert!(joined.contains("Slot A"));
         assert!(joined.contains("Windows — 192.168.1.42"));
         assert!(!joined.contains("Windows (.77)"));
         assert!(!joined.contains("MacBook Neo"));
@@ -2102,4 +2459,884 @@ fn keyring_store_rejects_invalid_utf8_and_has_no_plaintext_fallback() {
     let mut files = Vec::new();
     walk(tmp.path(), &mut files);
     assert!(files.is_empty(), "store created plaintext files: {files:?}");
+}
+
+#[test]
+fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_rejects() {
+    let (_tmp, _guard) = isolate_env();
+    let backend = FakeBackend::new();
+    backend.insert_entry(
+        SECRET_SCHEMA_NAME,
+        "A",
+        "OpenCode Go token slot A",
+        TOKENS[0].1,
+    );
+    backend.insert_entry(SECRET_SCHEMA_NAME, "B", "", TOKENS[1].1);
+    backend.insert_entry("org.example.foreign", "A", "Foreign", "sk-foreign-private");
+    let mut store = SecretServiceStore::with_backend(backend.clone());
+
+    let accounts = store.load_accounts().expect("load named accounts");
+    assert_eq!(
+        backend.list_calls()[0],
+        vec![("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string())]
+    );
+    let summary: Vec<(&str, &str, Option<&str>)> = accounts
+        .iter()
+        .map(|account| {
+            (
+                account.slot.as_str(),
+                account.name.as_str(),
+                account.token.as_ref().map(|token| token.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("A", "Slot A", Some(TOKENS[0].1)),
+            ("B", "Slot B", Some(TOKENS[1].1)),
+        ]
+    );
+    assert_eq!(default_account_name("A"), "Slot A");
+    assert_eq!(default_account_name("B"), "Slot B");
+    assert!(!window_safe_secrets(&accounts).contains("sk-foreign-private"));
+
+    assert_eq!(
+        normalize_account_name("  Viaje ñandú  ").unwrap(),
+        "Viaje ñandú"
+    );
+    assert_eq!(normalize_account_name("   "), Err(NameProblem::Blank));
+    assert_eq!(normalize_account_name(""), Err(NameProblem::Blank));
+    assert_eq!(
+        normalize_account_name("Bad\nName"),
+        Err(NameProblem::Confusing)
+    );
+    assert_eq!(
+        normalize_account_name("Bad\u{202e}Name"),
+        Err(NameProblem::Confusing)
+    );
+    assert_eq!(
+        normalize_account_name(&"x".repeat(ACCOUNT_NAME_MAX_CHARS + 1)),
+        Err(NameProblem::TooLong)
+    );
+
+    let work_slot = store.create_account("Work", "sk-fake-work").unwrap();
+    assert_ne!(work_slot, "A");
+    assert_ne!(work_slot, "B");
+    assert!(!work_slot.contains("Work"));
+    assert!(!work_slot.contains("sk-fake-work"));
+    let personal_slot = store
+        .create_account("Personal", "sk-fake-personal")
+        .unwrap();
+    let unicode_slot = store
+        .create_account("Viaje ñandú", "sk-fake-viaje")
+        .unwrap();
+    let unique_slots: std::collections::BTreeSet<&str> = [
+        work_slot.as_str(),
+        personal_slot.as_str(),
+        unicode_slot.as_str(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(unique_slots.len(), 3);
+
+    let create_calls = backend.store_calls();
+    assert_eq!(create_calls.len(), 3);
+    for (index, (name, expected_token, expected_slot)) in [
+        ("Work", "sk-fake-work", work_slot.as_str()),
+        ("Personal", "sk-fake-personal", personal_slot.as_str()),
+        ("Viaje ñandú", "sk-fake-viaje", unicode_slot.as_str()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (label, attrs, secret, replace) = &create_calls[index];
+        assert_eq!(label, name);
+        assert_eq!(secret, expected_token);
+        assert!(!replace, "creating must not overwrite an existing item");
+        assert_eq!(
+            attrs,
+            &vec![
+                ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
+                ("slot".to_string(), (*expected_slot).to_string()),
+            ]
+        );
+        assert!(!label.contains("sk-fake"));
+        assert!(!attrs.iter().any(|(_, value)| value.contains("sk-fake")));
+    }
+
+    let accounts = store.load_accounts().unwrap();
+    assert_eq!(accounts.len(), 5);
+    assert_eq!(
+        accounts
+            .iter()
+            .map(|account| (account.slot.as_str(), account.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("A", "Slot A"),
+            ("B", "Slot B"),
+            (work_slot.as_str(), "Work"),
+            (personal_slot.as_str(), "Personal"),
+            (unicode_slot.as_str(), "Viaje ñandú"),
+        ]
+    );
+    assert_eq!(
+        backend.label_of("org.example.foreign", "A").as_deref(),
+        Some("Foreign")
+    );
+    assert_eq!(
+        backend
+            .entries()
+            .get(&("org.example.foreign".to_string(), "A".to_string()))
+            .map(String::as_str),
+        Some("sk-foreign-private")
+    );
+
+    let store_writes_before = backend.store_calls().len();
+    store.rename_account(&work_slot, "Trabajo").unwrap();
+    assert_eq!(backend.store_calls().len(), store_writes_before);
+    let label_calls = backend.label_calls();
+    assert_eq!(label_calls.len(), 1);
+    assert_eq!(label_calls[0].1, "Trabajo");
+    assert_eq!(
+        label_calls[0].0,
+        vec![
+            ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
+            ("slot".to_string(), work_slot.clone()),
+        ]
+    );
+    assert_eq!(
+        backend.label_of(SECRET_SCHEMA_NAME, &work_slot).as_deref(),
+        Some("Trabajo")
+    );
+    let accounts = store.load_accounts().unwrap();
+    let names: BTreeMap<&str, (&str, &str)> = accounts
+        .iter()
+        .map(|account| {
+            (
+                account.slot.as_str(),
+                (
+                    account.name.as_str(),
+                    account
+                        .token
+                        .as_ref()
+                        .map(|token| token.as_str())
+                        .unwrap_or(""),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(names[work_slot.as_str()], ("Trabajo", "sk-fake-work"));
+    assert_eq!(
+        names[personal_slot.as_str()],
+        ("Personal", "sk-fake-personal")
+    );
+    assert_eq!(
+        names[unicode_slot.as_str()],
+        ("Viaje ñandú", "sk-fake-viaje")
+    );
+    assert_eq!(names["B"], ("Slot B", TOKENS[1].1));
+
+    store
+        .update_account_token(&work_slot, "sk-fake-work-2")
+        .unwrap();
+    let calls = backend.store_calls();
+    assert_eq!(calls.len(), store_writes_before + 1);
+    let (label, attrs, secret, replace) = calls.last().unwrap();
+    assert_eq!(label, "Trabajo");
+    assert_eq!(
+        attrs,
+        &vec![
+            ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
+            ("slot".to_string(), work_slot.clone()),
+        ]
+    );
+    assert_eq!(secret, "sk-fake-work-2");
+    assert!(
+        replace,
+        "updating an existing account replaces only that item"
+    );
+    let accounts = store.load_accounts().unwrap();
+    let after_update: BTreeMap<&str, (&str, &str)> = accounts
+        .iter()
+        .map(|account| {
+            (
+                account.slot.as_str(),
+                (
+                    account.name.as_str(),
+                    account
+                        .token
+                        .as_ref()
+                        .map(|token| token.as_str())
+                        .unwrap_or(""),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(
+        after_update[work_slot.as_str()],
+        ("Trabajo", "sk-fake-work-2")
+    );
+    assert_eq!(
+        after_update[personal_slot.as_str()],
+        ("Personal", "sk-fake-personal")
+    );
+
+    let writes_before = backend.store_calls().len();
+    let labels_before = backend.label_calls().len();
+    for bad_name in [
+        "",
+        "   ",
+        "Bad\nName",
+        "Bad\u{202e}Name",
+        "Bad\u{200b}Name",
+        &"x".repeat(ACCOUNT_NAME_MAX_CHARS + 1),
+    ] {
+        assert_eq!(
+            store
+                .create_account(bad_name, "sk-fake-reject")
+                .unwrap_err(),
+            KeyringError::Failed,
+            "create name={bad_name:?}"
+        );
+        assert_eq!(
+            store.rename_account(&work_slot, bad_name).unwrap_err(),
+            KeyringError::Failed,
+            "rename name={bad_name:?}"
+        );
+    }
+    assert_eq!(
+        store.rename_account(&personal_slot, "trabajo").unwrap_err(),
+        KeyringError::Failed
+    );
+    assert_eq!(
+        store
+            .create_account("TRABAJO", "sk-fake-reject")
+            .unwrap_err(),
+        KeyringError::Failed
+    );
+    for bad_token in ["", "bad token", &format!("sk-{}", "a".repeat(513))] {
+        assert_eq!(
+            store.create_account("Another", bad_token).unwrap_err(),
+            KeyringError::Failed
+        );
+        assert_eq!(
+            store
+                .update_account_token(&work_slot, bad_token)
+                .unwrap_err(),
+            KeyringError::Failed
+        );
+    }
+    assert_eq!(backend.store_calls().len(), writes_before);
+    assert_eq!(backend.label_calls().len(), labels_before);
+
+    backend.set_store_error(Some(KeyringError::Locked));
+    assert_eq!(
+        store
+            .create_account("Blocked", "sk-fake-blocked")
+            .unwrap_err(),
+        KeyringError::Locked
+    );
+    assert_eq!(
+        store
+            .update_account_token(&work_slot, "sk-fake-blocked")
+            .unwrap_err(),
+        KeyringError::Locked
+    );
+    backend.set_store_error(None);
+    backend.set_label_error(Some(KeyringError::Unavailable));
+    assert_eq!(
+        store.rename_account(&work_slot, "Unavailable").unwrap_err(),
+        KeyringError::Unavailable
+    );
+    backend.set_label_error(None);
+    backend.set_find_error(Some(KeyringError::Unavailable));
+    assert!(store.load_accounts().is_err());
+    backend.set_find_error(None);
+
+    let accounts = store.load_accounts().unwrap();
+    for account in &accounts {
+        let name = &account.name;
+        let token = account
+            .token
+            .as_ref()
+            .map(|token| token.as_str())
+            .unwrap_or("");
+        assert!(!name.contains(token));
+        assert!(!name.contains("sk-fake"));
+    }
+    for (label, attrs, secret, _) in backend.store_calls() {
+        assert!(!label.contains("sk-fake"));
+        assert!(!label.contains(&secret));
+        for (key, value) in attrs {
+            assert!(!key.contains("sk-fake"));
+            assert!(!value.contains("sk-fake"));
+            assert!(!value.contains(&secret));
+        }
+    }
+}
+
+fn window_safe_secrets(accounts: &[StoredAccount]) -> String {
+    accounts
+        .iter()
+        .filter_map(|account| account.token.as_ref().map(|token| token.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispatch() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        let report = make_report(
+            FleetResult::Updated,
+            vec![updated_device(DeviceId::Hexatron)],
+        );
+        let dispatch = Arc::new(FakeDispatch::new(report));
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        assert_eq!(app.account_slots(), vec!["A", "B"]);
+        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
+
+        let named = [
+            ("Alpha", "sk-fake-alpha"),
+            ("Trabajo ñandú", "sk-fake-beta"),
+            ("Gamma", "sk-fake-gamma"),
+        ];
+        for (name, token) in named {
+            app.new_name_entry.set_text(name);
+            app.token_entry.set_text(token);
+            app.add_button.clicked();
+            drain_events();
+            assert_eq!(
+                store.create_attempts().last(),
+                Some(&(name.to_string(), token.to_string())),
+                "create attempt for {name}"
+            );
+            assert_eq!(app.token_entry.text().as_str(), "");
+            assert_eq!(app.new_name_entry.text().as_str(), "");
+            assert!(app.account_names().contains(&name.to_string()));
+            let text = window_text(&app);
+            assert!(text.contains(name), "missing visible name {name}");
+            assert!(!text.contains(token), "leaked token {token}");
+            assert!(app.feedback_label.text().contains(name));
+            assert!(app
+                .feedback_label
+                .text()
+                .contains("not been applied to any device"));
+            assert!(dispatch.calls().is_empty());
+        }
+        let slots = app.account_slots();
+        assert_eq!(slots.len(), 5);
+        let unique_slots: std::collections::BTreeSet<&str> =
+            slots.iter().map(String::as_str).collect();
+        assert_eq!(unique_slots.len(), 5);
+        assert_eq!(&slots[..2], ["A", "B"]);
+        let slot_for = |name: &str| -> String {
+            slots
+                .iter()
+                .find(|slot| app.account_name_for(slot).as_deref() == Some(name))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing slot for {name}"))
+        };
+        let alpha_slot = slot_for("Alpha");
+        let beta_slot = slot_for("Trabajo ñandú");
+        let gamma_slot = slot_for("Gamma");
+        assert_eq!(
+            store.account_entry(&alpha_slot).map(|entry| entry.1),
+            Some("sk-fake-alpha".to_string())
+        );
+        assert_eq!(
+            store.account_entry(&beta_slot).map(|entry| entry.1),
+            Some("sk-fake-beta".to_string())
+        );
+        assert_eq!(
+            store.account_entry(&gamma_slot).map(|entry| entry.1),
+            Some("sk-fake-gamma".to_string())
+        );
+
+        let radio = app.account_radio(&alpha_slot).expect("alpha radio");
+        radio.set_active(true);
+        drain_events();
+        assert_eq!(app.selected_account_slot(), alpha_slot);
+        assert_eq!(app.selected_account_name().as_deref(), Some("Alpha"));
+        assert!(app
+            .apply_button
+            .label()
+            .unwrap_or_default()
+            .contains("Alpha"));
+        assert!(app
+            .apply_hint
+            .text()
+            .contains("Select at least one device."));
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        assert!(app.apply_hint.text().contains("Alpha"));
+        assert!(dispatch.calls().is_empty());
+
+        app.token_entry.set_text("sk-fake-alpha-2");
+        app.update_button.clicked();
+        drain_events();
+        assert_eq!(
+            store.update_attempts(),
+            vec![(alpha_slot.clone(), "sk-fake-alpha-2".to_string())]
+        );
+        assert_eq!(app.token_entry.text().as_str(), "");
+        assert_eq!(
+            store.account_entry(&alpha_slot),
+            Some(("Alpha".to_string(), "sk-fake-alpha-2".to_string()))
+        );
+        assert_eq!(
+            store.account_entry(&beta_slot),
+            Some(("Trabajo ñandú".to_string(), "sk-fake-beta".to_string()))
+        );
+        assert_eq!(
+            store.account_entry(&gamma_slot),
+            Some(("Gamma".to_string(), "sk-fake-gamma".to_string()))
+        );
+        assert_eq!(app.selected_account_slot(), alpha_slot);
+        let text = window_text(&app);
+        assert!(!text.contains("sk-fake-alpha-2"));
+        assert!(app.feedback_label.text().contains("Alpha"));
+        assert!(app
+            .feedback_label
+            .text()
+            .contains("not been applied to any device"));
+        assert!(dispatch.calls().is_empty());
+
+        app.rename_entry.set_text("Alpha Renacida ñ");
+        app.rename_button.clicked();
+        drain_events();
+        assert_eq!(
+            store.rename_attempts(),
+            vec![(alpha_slot.clone(), "Alpha Renacida ñ".to_string())]
+        );
+        assert_eq!(app.rename_entry.text().as_str(), "");
+        assert_eq!(app.selected_account_slot(), alpha_slot);
+        assert_eq!(
+            app.selected_account_name().as_deref(),
+            Some("Alpha Renacida ñ")
+        );
+        assert_eq!(
+            store.account_entry(&alpha_slot),
+            Some((
+                "Alpha Renacida ñ".to_string(),
+                "sk-fake-alpha-2".to_string()
+            ))
+        );
+        assert!(window_text(&app).contains("Alpha Renacida ñ"));
+        assert!(dispatch.calls().is_empty());
+
+        let writes_before = store.total_write_attempts();
+        let names_before = app.account_names();
+        for bad_name in [
+            "",
+            "   ",
+            "gamma",
+            "Gamma",
+            "Bad\u{202e}Name",
+            "Bad\nName",
+            "Bad\u{200b}Name",
+        ] {
+            app.new_name_entry.set_text(bad_name);
+            app.token_entry.set_text("sk-fake-rejected");
+            app.add_button.clicked();
+            drain_events();
+            assert_eq!(
+                store.total_write_attempts(),
+                writes_before,
+                "invalid new name must not write: {bad_name:?}"
+            );
+            assert_eq!(app.token_entry.text().as_str(), "");
+            assert_eq!(app.account_names(), names_before);
+            assert!(app.feedback_label.text().to_lowercase().contains("name"));
+        }
+        for bad_name in ["", "   ", "gamma", "Gamma", "Bad\u{202e}Name", "Bad\nName"] {
+            app.rename_entry.set_text(bad_name);
+            app.rename_button.clicked();
+            drain_events();
+            assert_eq!(
+                store.total_write_attempts(),
+                writes_before,
+                "invalid rename must not write: {bad_name:?}"
+            );
+            assert_eq!(
+                app.selected_account_name().as_deref(),
+                Some("Alpha Renacida ñ")
+            );
+        }
+        for bad_token in [
+            "".to_string(),
+            "bad token".to_string(),
+            format!("sk-{}", "a".repeat(513)),
+        ] {
+            app.token_entry.set_text(&bad_token);
+            app.update_button.clicked();
+            drain_events();
+            assert_eq!(
+                store.total_write_attempts(),
+                writes_before,
+                "invalid token must not write"
+            );
+            assert_eq!(app.token_entry.text().as_str(), "");
+            assert_eq!(
+                store.account_entry(&alpha_slot),
+                Some((
+                    "Alpha Renacida ñ".to_string(),
+                    "sk-fake-alpha-2".to_string()
+                ))
+            );
+            assert!(app.feedback_label.text().contains("not saved"));
+        }
+
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation dialog");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Alpha Renacida ñ"));
+        assert!(joined.contains(DESCRIPTION));
+        assert!(joined.contains("Hexatron — 192.168.1.31"));
+        assert!(!joined.contains("sk-fake-alpha-2"));
+        assert!(!joined.contains("sk-fake-beta"));
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "named account dispatch");
+        let calls = dispatch.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].token, "sk-fake-alpha-2");
+        assert_eq!(calls[0].selection, vec!["hexatron"]);
+        assert!(app.result_summary.text().contains("Alpha Renacida ñ"));
+        assert!(app.result_summary.text().contains("Complete"));
+        assert!(!window_text(&app).contains("sk-fake-alpha-2"));
+
+        drop(_window_guard);
+        let restarted_dispatch = Arc::new(FakeDispatch::default());
+        let app2 = make_app(store.clone(), restarted_dispatch.clone());
+        let _window_guard2 = WindowGuard(app2.window.clone());
+        show_app(&app2);
+        assert_eq!(
+            app2.account_names(),
+            vec![
+                "Slot A",
+                "Slot B",
+                "Alpha Renacida ñ",
+                "Trabajo ñandú",
+                "Gamma"
+            ]
+        );
+        let reloaded_slots = app2.account_slots();
+        assert_eq!(
+            &reloaded_slots[2..],
+            [alpha_slot.clone(), beta_slot.clone(), gamma_slot.clone()]
+        );
+        let joined2 = window_text(&app2);
+        for secret in [
+            "sk-fake-alpha-2",
+            "sk-fake-beta",
+            "sk-fake-gamma",
+            "sk-fake-alpha",
+        ] {
+            assert!(!joined2.contains(secret), "leaked {secret} after restart");
+        }
+        app2.account_radio(&gamma_slot)
+            .expect("gamma radio after restart")
+            .set_active(true);
+        drain_events();
+        assert_eq!(app2.selected_account_slot(), gamma_slot);
+        assert_eq!(app2.selected_account_name().as_deref(), Some("Gamma"));
+        app2.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        app2.apply_button.clicked();
+        drain_events();
+        let dialog = app2.confirm_dialog().expect("restarted confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Gamma"));
+        assert!(joined.contains(DESCRIPTION));
+        dialog.response(gtk::ResponseType::Cancel);
+        drain_events();
+        assert!(restarted_dispatch.calls().is_empty());
+        assert_eq!(
+            store.account_entry(&gamma_slot).map(|entry| entry.1),
+            Some("sk-fake-gamma".to_string())
+        );
+    });
+}
+
+#[test]
+fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_store() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        backend.insert_entry(
+            SECRET_SCHEMA_NAME,
+            "A",
+            "OpenCode Go token slot A",
+            TOKENS[0].1,
+        );
+        backend.insert_entry(SECRET_SCHEMA_NAME, "B", "", TOKENS[1].1);
+        backend.insert_entry("org.example.other", "A", "Foreign", "sk-foreign-private");
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Updated,
+            vec![updated_device(DeviceId::Legion)],
+        )));
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        assert_eq!(app.account_slots(), vec!["A", "B"]);
+        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
+        assert_eq!(
+            app.account_state_label("A").unwrap().text().as_str(),
+            "Saved in keyring"
+        );
+        assert_eq!(
+            app.account_state_label("B").unwrap().text().as_str(),
+            "Saved in keyring"
+        );
+        let text = window_text(&app);
+        assert!(!text.contains(TOKENS[0].1));
+        assert!(!text.contains(TOKENS[1].1));
+        assert!(!text.contains("sk-foreign-private"));
+        assert!(!text.contains("Foreign"));
+        assert_eq!(backend.label_calls().len(), 0);
+        assert_eq!(backend.store_calls().len(), 0);
+
+        app.rename_entry.set_text("Trabajo");
+        app.rename_button.clicked();
+        drain_events();
+        assert_eq!(backend.label_calls().len(), 1);
+        assert_eq!(backend.label_calls()[0].1, "Trabajo");
+        assert_eq!(
+            backend.label_calls()[0].0,
+            vec![
+                ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
+                ("slot".to_string(), "A".to_string()),
+            ]
+        );
+        assert_eq!(backend.store_calls().len(), 0);
+        assert_eq!(
+            backend
+                .entries()
+                .get(&(SECRET_SCHEMA_NAME.to_string(), "A".to_string()))
+                .map(String::as_str),
+            Some(TOKENS[0].1)
+        );
+        assert_eq!(app.account_slots(), vec!["A", "B"]);
+        assert_eq!(app.account_names(), vec!["Trabajo", "Slot B"]);
+        assert!(app
+            .apply_button
+            .label()
+            .unwrap_or_default()
+            .contains("Trabajo"));
+        assert!(!window_text(&app).contains(TOKENS[0].1));
+
+        app.token_entry.set_text("sk-fake-a-updated");
+        app.update_button.clicked();
+        drain_events();
+        let calls = backend.store_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "Trabajo");
+        assert_eq!(
+            calls[0].1,
+            vec![
+                ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
+                ("slot".to_string(), "A".to_string()),
+            ]
+        );
+        assert_eq!(calls[0].2, "sk-fake-a-updated");
+        assert!(calls[0].3);
+        assert_eq!(
+            backend
+                .entries()
+                .get(&(SECRET_SCHEMA_NAME.to_string(), "B".to_string()))
+                .map(String::as_str),
+            Some(TOKENS[1].1)
+        );
+        assert_eq!(
+            backend
+                .entries()
+                .get(&(SECRET_SCHEMA_NAME.to_string(), "A".to_string()))
+                .map(String::as_str),
+            Some("sk-fake-a-updated")
+        );
+        assert_eq!(
+            backend
+                .entries()
+                .get(&("org.example.other".to_string(), "A".to_string()))
+                .map(String::as_str),
+            Some("sk-foreign-private")
+        );
+        let labels_before = backend.label_calls().len();
+        app.rename_entry.set_text("slot b");
+        app.rename_button.clicked();
+        drain_events();
+        assert_eq!(backend.label_calls().len(), labels_before);
+        assert_eq!(app.account_names(), vec!["Trabajo", "Slot B"]);
+        assert!(dispatch.calls().is_empty());
+        assert!(!window_text(&app).contains("sk-fake-a-updated"));
+    });
+}
+
+#[test]
+fn many_named_accounts_and_long_names_scroll_with_fixed_footer() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        for index in 0..12 {
+            store.insert_account(
+                &format!("account-{index:02}"),
+                &format!(
+                    "Cuenta {index:02} — nombre largo para comprobar el desplazamiento y ajuste {}",
+                    "detalle ".repeat(8)
+                ),
+                &format!("sk-fake-many-{index:02}"),
+            );
+        }
+        let app = make_app(store, Arc::new(FakeDispatch::default()));
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        pump_until(
+            || {
+                app.window.is_realized()
+                    && app.apply_button.is_realized()
+                    && app.apply_button.allocation().height() > 0
+            },
+            "many accounts layout",
+        );
+        assert_eq!(app.window.size(), (1040, 700));
+        assert_eq!(app.account_slots().len(), 14);
+        let names = app.account_names();
+        assert_eq!(names.len(), 14);
+        for index in 0..12 {
+            assert!(names
+                .iter()
+                .any(|name| name.starts_with(&format!("Cuenta {index:02} —"))));
+        }
+        let long_slot = "account-11";
+        let radio = app.account_radio(long_slot).expect("long-name radio");
+        let accessible = radio.accessible().expect("accessible");
+        assert!(accessible
+            .name()
+            .unwrap_or_default()
+            .contains("Cuenta 11 —"));
+        let scroller =
+            scroll_ancestor(radio.upcast_ref::<gtk::Widget>()).expect("account scroller");
+        assert_eq!(
+            scroller.policy(),
+            (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic)
+        );
+        assert!(
+            scroller.vadjustment().upper() > scroller.vadjustment().page_size(),
+            "many accounts should scroll instead of expanding unbounded"
+        );
+        let name_label = app
+            .account_name_label(long_slot)
+            .expect("account name label");
+        assert!(name_label.is_line_wrap());
+        assert!(name_label.text().to_string().contains("detalle"));
+        assert!(scroll_ancestor(app.apply_button.upcast_ref::<gtk::Widget>()).is_none());
+        let content = app.window.child().expect("content child");
+        let visible_height = content.allocation().height();
+        let (_, y) = app
+            .apply_button
+            .translate_coordinates(&content, 0, 0)
+            .expect("apply coordinates");
+        assert!(y >= 0);
+        assert!(y + app.apply_button.allocation().height() <= visible_height);
+        let text = window_text(&app);
+        assert!(!text.contains("sk-fake-many-"));
+    });
+}
+
+#[test]
+fn confirmation_rejects_account_rename_token_update_and_keyring_failure_without_dispatch() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]);
+        let report = make_report(
+            FleetResult::Updated,
+            vec![updated_device(DeviceId::Hexatron)],
+        );
+        let dispatch = Arc::new(FakeDispatch::new(report));
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation");
+        app.rename_entry.set_text("Renamed While Confirming");
+        app.rename_button.clicked();
+        drain_events();
+        dialog.response(gtk::ResponseType::Ok);
+        drain_events();
+        assert!(app.confirm_dialog().is_none());
+        assert_eq!(dispatch.call_count(), 0);
+        assert!(app
+            .feedback_label
+            .text()
+            .to_lowercase()
+            .contains("cancelled"));
+
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation after rename");
+        app.token_entry.set_text("sk-fake-updated-during-confirm");
+        app.update_button.clicked();
+        drain_events();
+        dialog.response(gtk::ResponseType::Ok);
+        drain_events();
+        assert!(app.confirm_dialog().is_none());
+        assert_eq!(dispatch.call_count(), 0);
+        assert!(app
+            .feedback_label
+            .text()
+            .to_lowercase()
+            .contains("cancelled"));
+
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app
+            .confirm_dialog()
+            .expect("confirmation before keyring failure");
+        store.set_save_failure(Some(KeyringError::Locked));
+        app.token_entry.set_text("sk-fake-failed-during-confirm");
+        app.update_button.clicked();
+        drain_events();
+        assert_eq!(app.token_entry.text().as_str(), "");
+        dialog.response(gtk::ResponseType::Ok);
+        drain_events();
+        assert!(app.confirm_dialog().is_none());
+        assert_eq!(dispatch.call_count(), 0);
+        assert!(app
+            .feedback_label
+            .text()
+            .to_lowercase()
+            .contains("cancelled"));
+
+        store.set_save_failure(None);
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("final confirmation");
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "final dispatch after failures");
+        assert_eq!(dispatch.call_count(), 1);
+        assert_eq!(dispatch.calls()[0].token, "sk-fake-updated-during-confirm");
+        assert_eq!(
+            store.account_entry("A").map(|entry| entry.1),
+            Some("sk-fake-updated-during-confirm".to_string())
+        );
+        assert!(!window_text(&app).contains("sk-fake-updated-during-confirm"));
+    });
 }
