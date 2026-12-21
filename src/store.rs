@@ -1,13 +1,14 @@
 //! Secret Service keyring store for named OpenCode Go token accounts.
 //!
-//! Legacy slots `A` and `B` remain discoverable with their original
-//! attributes and labels. New accounts use a stable opaque `slot` attribute
-//! and store the user-visible name in the item label only.
+//! Every stored item is a real saved account identified by its opaque
+//! `slot` attribute and displayed under its editable item label. Legacy
+//! auto-generated labels, blank labels, and invalid labels map to stable
+//! neutral display names without rewriting existing items.
 
 use crate::receiver::valid_token;
 use secret_service::blocking::SecretService;
 use secret_service::EncryptionType;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -17,6 +18,9 @@ pub const SCHEMA_ATTRIBUTE: &str = "xdg:schema";
 pub const SLOT_ATTRIBUTE: &str = "slot";
 pub const SECRET_CONTENT_TYPE: &str = "text/plain";
 pub const ACCOUNT_NAME_MAX_CHARS: usize = 200;
+
+const LEGACY_LABEL_PREFIX: &str = "OpenCode Go token slot ";
+const FALLBACK_NAME_PREFIX: &str = "Saved account ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameProblem {
@@ -77,31 +81,24 @@ pub fn normalize_account_name(name: &str) -> Result<String, NameProblem> {
     Ok(trimmed.to_string())
 }
 
-pub fn default_account_name(slot: &str) -> String {
-    match slot {
-        "A" => "Slot A".to_string(),
-        "B" => "Slot B".to_string(),
-        other => format!("Account {other}"),
-    }
+fn is_legacy_auto_label(label: &str) -> bool {
+    label.trim().starts_with(LEGACY_LABEL_PREFIX)
 }
 
-fn legacy_label(slot: &str) -> Option<&'static str> {
-    match slot {
-        "A" => Some("OpenCode Go token slot A"),
-        "B" => Some("OpenCode Go token slot B"),
-        _ => None,
+fn explicit_account_name(name: &str) -> Result<String, KeyringError> {
+    let normalized = normalize_account_name(name).map_err(|_| KeyringError::Failed)?;
+    if is_legacy_auto_label(&normalized) {
+        return Err(KeyringError::Failed);
     }
+    Ok(normalized)
 }
 
-fn display_name_for(slot: &str, stored_label: &str) -> String {
-    let trimmed = stored_label.trim();
-    if trimmed.is_empty() || legacy_label(slot) == Some(trimmed) {
-        return default_account_name(slot);
+fn classify_label(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || is_legacy_auto_label(trimmed) {
+        return None;
     }
-    match normalize_account_name(trimmed) {
-        Ok(name) => name,
-        Err(_) => default_account_name(slot),
-    }
+    normalize_account_name(trimmed).ok()
 }
 
 fn name_key(name: &str) -> String {
@@ -109,52 +106,11 @@ fn name_key(name: &str) -> String {
 }
 
 fn ensure_unique_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), KeyringError> {
-    let mut seen = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     names
         .into_iter()
-        .find(|name| seen.insert(name_key(name), ()).is_some())
+        .find(|name| !seen.insert(name_key(name)))
         .map_or(Ok(()), |_| Err(KeyringError::Failed))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Slot {
-    A,
-    B,
-}
-
-impl Slot {
-    pub const ALL: [Slot; 2] = [Slot::A, Slot::B];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Slot::A => "A",
-            Slot::B => "B",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Slot> {
-        match value {
-            "A" => Some(Slot::A),
-            "B" => Some(Slot::B),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Slot::A => "OpenCode Go token slot A",
-            Slot::B => "OpenCode Go token slot B",
-        }
-    }
-}
-
-pub type KeyringAttributes = Vec<(&'static str, &'static str)>;
-
-pub fn slot_attributes(slot: Slot) -> KeyringAttributes {
-    vec![
-        (SCHEMA_ATTRIBUTE, SECRET_SCHEMA_NAME),
-        (SLOT_ATTRIBUTE, slot.as_str()),
-    ]
 }
 
 pub fn account_attributes(slot: &str) -> Vec<(&'static str, &str)> {
@@ -186,7 +142,7 @@ impl std::error::Error for KeyringError {}
 pub struct StoredAccount {
     pub slot: String,
     pub name: String,
-    pub token: Option<Zeroizing<String>>,
+    pub token: Zeroizing<String>,
 }
 
 pub struct KeyringItem {
@@ -196,26 +152,9 @@ pub struct KeyringItem {
 }
 
 pub trait TokenStore {
-    fn load(&mut self, slot: Slot) -> Result<Option<Zeroizing<String>>, KeyringError>;
-    fn save(&mut self, slot: Slot, token: &str) -> Result<(), KeyringError>;
+    fn load_accounts(&mut self) -> Result<Vec<StoredAccount>, KeyringError>;
 
-    fn load_accounts(&mut self) -> Result<Vec<StoredAccount>, KeyringError> {
-        let mut accounts = Vec::new();
-        for slot in Slot::ALL {
-            let token = self.load(slot)?;
-            accounts.push(StoredAccount {
-                slot: slot.as_str().to_string(),
-                name: default_account_name(slot.as_str()),
-                token,
-            });
-        }
-        Ok(accounts)
-    }
-
-    fn create_account(&mut self, name: &str, token: &str) -> Result<String, KeyringError> {
-        let _ = (name, token);
-        Err(KeyringError::Failed)
-    }
+    fn create_account(&mut self, name: &str, token: &str) -> Result<String, KeyringError>;
 
     fn update_account_token(
         &mut self,
@@ -223,23 +162,12 @@ pub trait TokenStore {
         expected_name: &str,
         expected_token: Option<&str>,
         token: &str,
-    ) -> Result<(), KeyringError> {
-        let _ = (slot, expected_name, expected_token, token);
-        Err(KeyringError::Failed)
-    }
+    ) -> Result<(), KeyringError>;
 
-    fn rename_account(&mut self, slot: &str, name: &str) -> Result<(), KeyringError> {
-        let _ = (slot, name);
-        Err(KeyringError::Failed)
-    }
+    fn rename_account(&mut self, slot: &str, name: &str) -> Result<(), KeyringError>;
 }
 
 pub trait KeyringBackend {
-    fn find_secrets(
-        &mut self,
-        attributes: &[(&'static str, &str)],
-    ) -> Result<Vec<Zeroizing<Vec<u8>>>, KeyringError>;
-
     fn store_secret(
         &mut self,
         label: &str,
@@ -251,19 +179,13 @@ pub trait KeyringBackend {
     fn list_items(
         &mut self,
         attributes: &[(&'static str, &str)],
-    ) -> Result<Vec<KeyringItem>, KeyringError> {
-        let _ = attributes;
-        Ok(Vec::new())
-    }
+    ) -> Result<Vec<KeyringItem>, KeyringError>;
 
     fn set_label(
         &mut self,
         attributes: &[(&'static str, &str)],
         label: &str,
-    ) -> Result<(), KeyringError> {
-        let _ = (attributes, label);
-        Err(KeyringError::Failed)
-    }
+    ) -> Result<(), KeyringError>;
 }
 
 pub struct SecretServiceStore<B: KeyringBackend = SystemKeyring> {
@@ -286,17 +208,47 @@ impl Default for SecretServiceStore<SystemKeyring> {
     }
 }
 
+struct RawAccount {
+    slot: String,
+    name: String,
+    explicit_name: Option<String>,
+    raw_label: String,
+    token: Zeroizing<String>,
+}
+
 impl<B: KeyringBackend> SecretServiceStore<B> {
     pub fn with_backend(backend: B) -> Self {
         Self { backend }
     }
 
-    fn sorted_slot(slot: &str) -> (u8, &str) {
-        match slot {
-            "A" => (0, slot),
-            "B" => (1, slot),
-            _ => (2, slot),
+    fn assign_display_names(raw: &mut [RawAccount]) -> Result<(), KeyringError> {
+        let explicit_names: Vec<&str> = raw
+            .iter()
+            .filter_map(|account| account.explicit_name.as_deref())
+            .collect();
+        ensure_unique_names(explicit_names.iter().copied())?;
+        let mut used: BTreeSet<String> = explicit_names.iter().map(|name| name_key(name)).collect();
+        let mut next = 1usize;
+        let mut names = Vec::with_capacity(raw.len());
+        for account in raw.iter() {
+            if let Some(name) = &account.explicit_name {
+                names.push(name.clone());
+                continue;
+            }
+            loop {
+                let candidate = format!("{FALLBACK_NAME_PREFIX}{next}");
+                next += 1;
+                if used.insert(name_key(&candidate)) {
+                    names.push(candidate);
+                    break;
+                }
+            }
         }
+        ensure_unique_names(names.iter().map(String::as_str))?;
+        for (account, name) in raw.iter_mut().zip(names) {
+            account.name = name;
+        }
+        Ok(())
     }
 
     fn raw_accounts(&mut self) -> Result<Vec<RawAccount>, KeyringError> {
@@ -304,7 +256,7 @@ impl<B: KeyringBackend> SecretServiceStore<B> {
             .backend
             .list_items(&[(SCHEMA_ATTRIBUTE, SECRET_SCHEMA_NAME)])?;
         let mut raw = Vec::with_capacity(items.len());
-        let mut seen_slots = BTreeMap::new();
+        let mut seen_slots = BTreeSet::new();
         for item in items {
             let mut schema_seen = false;
             let mut slot_value: Option<String> = None;
@@ -336,42 +288,28 @@ impl<B: KeyringBackend> SecretServiceStore<B> {
             {
                 return Err(KeyringError::Failed);
             }
-            if seen_slots.insert(slot.clone(), ()).is_some() {
+            if !seen_slots.insert(slot.clone()) {
                 return Err(KeyringError::Failed);
             }
             let text = std::str::from_utf8(&item.secret).map_err(|_| KeyringError::Failed)?;
-            let name = display_name_for(&slot, &item.label);
             raw.push(RawAccount {
                 slot,
-                name,
+                name: String::new(),
+                explicit_name: classify_label(&item.label),
                 raw_label: item.label,
                 token: Zeroizing::new(text.to_owned()),
             });
         }
-        ensure_unique_names(raw.iter().map(|account| account.name.as_str()))?;
-        raw.sort_by(|left, right| {
-            Self::sorted_slot(&left.slot).cmp(&Self::sorted_slot(&right.slot))
-        });
+        raw.sort_by(|left, right| left.slot.cmp(&right.slot));
+        Self::assign_display_names(&mut raw)?;
         Ok(raw)
     }
 
     fn taken_names(raw: &[RawAccount], exclude_slot: Option<&str>) -> Vec<String> {
-        let mut names = Vec::new();
-        for account in raw {
-            if exclude_slot == Some(account.slot.as_str()) {
-                continue;
-            }
-            names.push(name_key(&account.name));
-        }
-        for missing in ["A", "B"] {
-            if exclude_slot == Some(missing) {
-                continue;
-            }
-            if !raw.iter().any(|account| account.slot == missing) {
-                names.push(name_key(&default_account_name(missing)));
-            }
-        }
-        names
+        raw.iter()
+            .filter(|account| exclude_slot != Some(account.slot.as_str()))
+            .map(|account| name_key(&account.name))
+            .collect()
     }
 
     fn next_slot(existing: &[RawAccount]) -> String {
@@ -391,76 +329,26 @@ impl<B: KeyringBackend> SecretServiceStore<B> {
     }
 }
 
-struct RawAccount {
-    slot: String,
-    name: String,
-    raw_label: String,
-    token: Zeroizing<String>,
-}
-
 impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
-    fn load(&mut self, slot: Slot) -> Result<Option<Zeroizing<String>>, KeyringError> {
-        let attributes = slot_attributes(slot);
-        let mut matches = self.backend.find_secrets(&attributes)?;
-        if matches.len() > 1 {
-            return Err(KeyringError::Failed);
-        }
-        let Some(bytes) = matches.pop() else {
-            return Ok(None);
-        };
-        let text = std::str::from_utf8(&bytes).map_err(|_| KeyringError::Failed)?;
-        Ok(Some(Zeroizing::new(text.to_owned())))
-    }
-
-    fn save(&mut self, slot: Slot, token: &str) -> Result<(), KeyringError> {
-        if !valid_token(token) {
-            return Err(KeyringError::Failed);
-        }
-        let attributes = slot_attributes(slot);
-        let matches = self.backend.find_secrets(&attributes)?;
-        if matches.len() > 1 {
-            return Err(KeyringError::Failed);
-        }
-        drop(matches);
-        self.backend
-            .store_secret(slot.label(), &attributes, token.as_bytes(), true)
-    }
-
     fn load_accounts(&mut self) -> Result<Vec<StoredAccount>, KeyringError> {
         let raw = self.raw_accounts()?;
-        let mut accounts: Vec<StoredAccount> = raw
+        Ok(raw
             .into_iter()
             .map(|account| StoredAccount {
                 slot: account.slot,
                 name: account.name,
-                token: Some(account.token),
+                token: account.token,
             })
-            .collect();
-        for slot in Slot::ALL {
-            let id = slot.as_str();
-            if !accounts.iter().any(|account| account.slot == id) {
-                accounts.push(StoredAccount {
-                    slot: id.to_string(),
-                    name: default_account_name(id),
-                    token: None,
-                });
-            }
-        }
-        ensure_unique_names(accounts.iter().map(|account| account.name.as_str()))?;
-        accounts.sort_by(|left, right| {
-            Self::sorted_slot(&left.slot).cmp(&Self::sorted_slot(&right.slot))
-        });
-        Ok(accounts)
+            .collect())
     }
 
     fn create_account(&mut self, name: &str, token: &str) -> Result<String, KeyringError> {
-        let normalized = normalize_account_name(name).map_err(|_| KeyringError::Failed)?;
+        let normalized = explicit_account_name(name)?;
         if !valid_token(token) {
             return Err(KeyringError::Failed);
         }
         let raw = self.raw_accounts()?;
-        let candidate_key = name_key(&normalized);
-        if Self::taken_names(&raw, None).contains(&candidate_key) {
+        if Self::taken_names(&raw, None).contains(&name_key(&normalized)) {
             return Err(KeyringError::Failed);
         }
         let slot = Self::next_slot(&raw);
@@ -499,16 +387,12 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
     }
 
     fn rename_account(&mut self, slot: &str, name: &str) -> Result<(), KeyringError> {
-        let normalized = normalize_account_name(name).map_err(|_| KeyringError::Failed)?;
-        let effective_name = display_name_for(slot, &normalized);
-        if effective_name != normalized {
-            return Err(KeyringError::Failed);
-        }
+        let normalized = explicit_account_name(name)?;
         let raw = self.raw_accounts()?;
         if !raw.iter().any(|account| account.slot == slot) {
             return Err(KeyringError::Failed);
         }
-        if Self::taken_names(&raw, Some(slot)).contains(&name_key(&effective_name)) {
+        if Self::taken_names(&raw, Some(slot)).contains(&name_key(&normalized)) {
             return Err(KeyringError::Failed);
         }
         let attributes = account_attributes(slot);
@@ -535,28 +419,6 @@ fn classify(error: secret_service::Error) -> KeyringError {
 }
 
 impl KeyringBackend for SystemKeyring {
-    fn find_secrets(
-        &mut self,
-        attributes: &[(&'static str, &str)],
-    ) -> Result<Vec<Zeroizing<Vec<u8>>>, KeyringError> {
-        let service = SecretService::connect(EncryptionType::Dh).map_err(classify)?;
-        let collection = service.get_default_collection().map_err(classify)?;
-        if collection.is_locked().map_err(classify)? {
-            return Err(KeyringError::Locked);
-        }
-        let items = collection
-            .search_items(attribute_map(attributes))
-            .map_err(classify)?;
-        let mut secrets = Vec::with_capacity(items.len());
-        for item in items {
-            if item.is_locked().map_err(classify)? {
-                return Err(KeyringError::Locked);
-            }
-            secrets.push(Zeroizing::new(item.get_secret().map_err(classify)?));
-        }
-        Ok(secrets)
-    }
-
     fn store_secret(
         &mut self,
         label: &str,

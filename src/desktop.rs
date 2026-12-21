@@ -84,14 +84,6 @@ impl AccountEntry {
     }
 }
 
-fn account_sort_key(slot: &str) -> (u8, &str) {
-    match slot {
-        "A" => (0, slot),
-        "B" => (1, slot),
-        _ => (2, slot),
-    }
-}
-
 #[derive(Clone)]
 struct Widgets {
     window: gtk::Window,
@@ -970,6 +962,7 @@ fn refresh_account_markers(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     };
     let active_labels = widgets.account_active_labels.borrow();
     let rows = widgets.account_rows.borrow();
+    let has_accounts = !entries.is_empty();
     let mut active_name: Option<String> = None;
     for (slot, name) in entries {
         let active = slot == selected_slot;
@@ -992,6 +985,9 @@ fn refresh_account_markers(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     }
     widgets.account_active_summary.set_text(&match active_name {
         Some(name) => format!("Active for Apply: \"{name}\""),
+        None if has_accounts => {
+            "Active for Apply: none — choose an account from the list.".to_string()
+        }
         None => "Active for Apply: none".to_string(),
     });
 }
@@ -1024,6 +1020,7 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         running,
         confirm_open,
         dispatch_count,
+        accounts_empty,
     ) = {
         let state = shared.borrow();
         let account = state.selected_account();
@@ -1040,6 +1037,7 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             state.running,
             state.confirm_dialog.is_some(),
             state.dispatch_count,
+            state.accounts.is_empty(),
         )
     };
     let selected_count = widgets
@@ -1063,7 +1061,6 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     for row in widgets.account_rows.borrow().values() {
         row.set_sensitive(editable);
     }
-    let accounts_empty = shared.borrow().accounts.is_empty();
     let show_empty_prompt = accounts_empty && !keyring_failed;
     widgets.account_empty_label.set_text(if show_empty_prompt {
         EMPTY_ACCOUNTS_PROMPT
@@ -1098,10 +1095,16 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         format!("Updating {} selected device(s)…", dispatch_count)
     } else if keyring_failed {
         "Resolve the keyring message and click Retry before applying.".to_string()
+    } else if accounts_empty {
+        if selected_count == 0 {
+            "Select at least one device.".to_string()
+        } else {
+            "Add an account and save a token first.".to_string()
+        }
+    } else if selected_name.is_none() {
+        "Choose an account from the saved accounts list first.".to_string()
     } else if selected_count == 0 {
         "Select at least one device.".to_string()
-    } else if selected_name.is_none() {
-        "Add an account and save a token first.".to_string()
     } else if selected_invalid {
         format!(
             "Replace the invalid stored value in account \"{}\" first.",
@@ -1118,6 +1121,41 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     };
     widgets.apply_hint.set_text(&hint);
     refresh_account_markers(widgets, shared);
+}
+
+fn build_loaded_accounts(
+    stored_accounts: Vec<StoredAccount>,
+) -> Result<(Vec<AccountEntry>, Vec<String>), KeyringError> {
+    let mut accounts = Vec::new();
+    let mut invalid_names = Vec::new();
+    for StoredAccount { slot, name, token } in stored_accounts {
+        if accounts
+            .iter()
+            .any(|account: &AccountEntry| account.slot == slot)
+        {
+            return Err(KeyringError::Failed);
+        }
+        if accounts.iter().any(|account: &AccountEntry| {
+            account.name.trim().to_lowercase() == name.trim().to_lowercase()
+        }) {
+            return Err(KeyringError::Failed);
+        }
+        let (token, invalid) = if receiver::valid_token(token.as_str()) {
+            (Some(token), false)
+        } else {
+            invalid_names.push(name.clone());
+            (None, true)
+        };
+        accounts.push(AccountEntry {
+            slot,
+            name,
+            token,
+            invalid,
+            stored: true,
+        });
+    }
+    accounts.sort_by(|left, right| left.slot.cmp(&right.slot));
+    Ok((accounts, invalid_names))
 }
 
 fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
@@ -1140,7 +1178,7 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     clear_results(widgets, shared);
     let result = {
         let mut state = shared.borrow_mut();
-        state.store.load_accounts()
+        state.store.load_accounts().and_then(build_loaded_accounts)
     };
     match result {
         Err(error) => {
@@ -1155,33 +1193,7 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             rebuild_account_list(widgets, shared);
             update_controls(widgets, shared);
         }
-        Ok(stored_accounts) => {
-            let mut accounts: Vec<AccountEntry> = Vec::new();
-            let mut invalid_names = Vec::new();
-            for StoredAccount { slot, name, token } in stored_accounts {
-                if accounts.iter().any(|account| account.slot == slot) {
-                    continue;
-                }
-                let Some(token) = token else {
-                    continue;
-                };
-                let (token, invalid, stored) = if receiver::valid_token(token.as_str()) {
-                    (Some(token), false, true)
-                } else {
-                    invalid_names.push(name.clone());
-                    (None, true, true)
-                };
-                accounts.push(AccountEntry {
-                    slot,
-                    name,
-                    token,
-                    invalid,
-                    stored,
-                });
-            }
-            accounts.sort_by(|left, right| {
-                account_sort_key(&left.slot).cmp(&account_sort_key(&right.slot))
-            });
+        Ok((accounts, invalid_names)) => {
             let selected = if !previous_selected.is_empty()
                 && accounts
                     .iter()
@@ -1189,10 +1201,7 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             {
                 previous_selected
             } else {
-                accounts
-                    .first()
-                    .map(|account| account.slot.clone())
-                    .unwrap_or_default()
+                String::new()
             };
             {
                 let mut state = shared.borrow_mut();
@@ -1462,10 +1471,6 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         Ok(slot) => {
             {
                 let mut state = shared.borrow_mut();
-                let keep_selection = state
-                    .accounts
-                    .iter()
-                    .any(|account| account.slot == state.selected_slot);
                 state.accounts.push(AccountEntry {
                     slot: slot.clone(),
                     name: name.clone(),
@@ -1473,12 +1478,9 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
                     invalid: false,
                     stored: true,
                 });
-                state.accounts.sort_by(|left, right| {
-                    account_sort_key(&left.slot).cmp(&account_sort_key(&right.slot))
-                });
-                if !keep_selection {
-                    state.selected_slot = slot;
-                }
+                state
+                    .accounts
+                    .sort_by(|left, right| left.slot.cmp(&right.slot));
                 state.preferred_slot = state.selected_slot.clone();
                 state.revision = state.revision.wrapping_add(1);
             }
@@ -1883,8 +1885,7 @@ fn on_confirm_response(
                 fresh_matches = first.is_some_and(|account| {
                     matches.next().is_none()
                         && account.name == context.name
-                        && account.token.as_ref().map(|value| value.as_str())
-                            == Some(token.as_str())
+                        && account.token.as_str() == token.as_str()
                 });
             }
             Err(error) => {

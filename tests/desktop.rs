@@ -15,9 +15,9 @@ use opencode_go_switcher::fleet::{
 };
 use opencode_go_switcher::receiver::{self, ClientReport, Clients, Reason, Status};
 use opencode_go_switcher::store::{
-    default_account_name, normalize_account_name, slot_attributes, KeyringBackend, KeyringError,
-    KeyringItem, NameProblem, SecretServiceStore, Slot, StoredAccount, TokenStore,
-    ACCOUNT_NAME_MAX_CHARS, SECRET_SCHEMA_NAME,
+    account_attributes, normalize_account_name, KeyringBackend, KeyringError, KeyringItem,
+    NameProblem, SecretServiceStore, StoredAccount, TokenStore, ACCOUNT_NAME_MAX_CHARS,
+    SECRET_SCHEMA_NAME,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -193,12 +193,9 @@ struct FakeAccount {
 
 #[derive(Default)]
 struct FakeStoreState {
-    values: BTreeMap<Slot, String>,
     accounts: BTreeMap<String, FakeAccount>,
     load_failure: Option<KeyringError>,
     save_failure: Option<KeyringError>,
-    load_calls: Vec<Slot>,
-    save_attempts: Vec<(Slot, String)>,
     load_accounts_calls: usize,
     create_attempts: Vec<(String, String)>,
     update_attempts: Vec<(String, String)>,
@@ -215,18 +212,10 @@ impl FakeStore {
         Self::default()
     }
 
-    fn with_values(values: &[(Slot, &str)]) -> Self {
+    fn with_accounts(accounts: &[(&str, &str, &str)]) -> Self {
         let store = Self::default();
-        for (slot, value) in values {
-            let mut state = store.state.lock().unwrap();
-            state.values.insert(*slot, (*value).to_string());
-            state.accounts.insert(
-                slot.as_str().to_string(),
-                FakeAccount {
-                    name: default_account_name(slot.as_str()),
-                    token: (*value).to_string(),
-                },
-            );
+        for (slot, name, token) in accounts {
+            store.insert_account(slot, name, token);
         }
         store
     }
@@ -240,13 +229,6 @@ impl FakeStore {
                 token: token.to_string(),
             },
         );
-        if let Some(slot) = Slot::parse(slot) {
-            state.values.insert(slot, token.to_string());
-        }
-    }
-
-    fn save_attempts(&self) -> Vec<(Slot, String)> {
-        self.state.lock().unwrap().save_attempts.clone()
     }
 
     fn load_accounts_calls(&self) -> usize {
@@ -286,72 +268,28 @@ impl FakeStore {
     fn set_save_failure(&self, failure: Option<KeyringError>) {
         self.state.lock().unwrap().save_failure = failure;
     }
+
+    fn remove_account(&self, slot: &str) {
+        self.state.lock().unwrap().accounts.remove(slot);
+    }
 }
 
 impl TokenStore for FakeStore {
-    fn load(&mut self, slot: Slot) -> Result<Option<Zeroizing<String>>, KeyringError> {
-        let mut state = self.state.lock().unwrap();
-        state.load_calls.push(slot);
-        if let Some(failure) = state.load_failure {
-            return Err(failure);
-        }
-        Ok(state
-            .values
-            .get(&slot)
-            .map(|value| Zeroizing::new(value.clone())))
-    }
-
-    fn save(&mut self, slot: Slot, token: &str) -> Result<(), KeyringError> {
-        let mut state = self.state.lock().unwrap();
-        state.save_attempts.push((slot, token.to_string()));
-        if let Some(failure) = state.save_failure {
-            return Err(failure);
-        }
-        state.values.insert(slot, token.to_string());
-        state.accounts.insert(
-            slot.as_str().to_string(),
-            FakeAccount {
-                name: default_account_name(slot.as_str()),
-                token: token.to_string(),
-            },
-        );
-        Ok(())
-    }
-
     fn load_accounts(&mut self) -> Result<Vec<StoredAccount>, KeyringError> {
         let mut state = self.state.lock().unwrap();
         state.load_accounts_calls += 1;
         if let Some(failure) = state.load_failure {
             return Err(failure);
         }
-        let mut accounts: Vec<StoredAccount> = state
+        Ok(state
             .accounts
             .iter()
             .map(|(slot, account)| StoredAccount {
                 slot: slot.clone(),
                 name: account.name.clone(),
-                token: Some(Zeroizing::new(account.token.clone())),
+                token: Zeroizing::new(account.token.clone()),
             })
-            .collect();
-        for slot in Slot::ALL {
-            let id = slot.as_str();
-            if !accounts.iter().any(|account| account.slot == id) {
-                accounts.push(StoredAccount {
-                    slot: id.to_string(),
-                    name: default_account_name(id),
-                    token: None,
-                });
-            }
-        }
-        accounts.sort_by(|left, right| {
-            let rank = |slot: &str| match slot {
-                "A" => 0,
-                "B" => 1,
-                _ => 2,
-            };
-            (rank(&left.slot), &left.slot).cmp(&(rank(&right.slot), &right.slot))
-        });
-        Ok(accounts)
+            .collect())
     }
 
     fn create_account(&mut self, name: &str, token: &str) -> Result<String, KeyringError> {
@@ -383,8 +321,8 @@ impl TokenStore for FakeStore {
     fn update_account_token(
         &mut self,
         slot: &str,
-        _expected_name: &str,
-        _expected_token: Option<&str>,
+        expected_name: &str,
+        expected_token: Option<&str>,
         token: &str,
     ) -> Result<(), KeyringError> {
         let mut state = self.state.lock().unwrap();
@@ -397,10 +335,12 @@ impl TokenStore for FakeStore {
         let Some(account) = state.accounts.get_mut(slot) else {
             return Err(KeyringError::Failed);
         };
-        account.token = token.to_string();
-        if let Some(slot) = Slot::parse(slot) {
-            state.values.insert(slot, token.to_string());
+        if account.name != expected_name
+            || expected_token.is_some_and(|expected| account.token != expected)
+        {
+            return Err(KeyringError::Failed);
         }
+        account.token = token.to_string();
         Ok(())
     }
 
@@ -597,6 +537,12 @@ fn row_labels(row: &gtk::ListBoxRow) -> Vec<String> {
     let mut labels = Vec::new();
     collect_label_texts(row.upcast_ref::<gtk::Widget>(), &mut labels);
     labels
+}
+
+fn account_rows_no_active(app: &SwitcherApp) -> bool {
+    account_rows(app)
+        .iter()
+        .all(|row| !row_labels(row).iter().any(|label| label == "Active"))
 }
 
 fn account_row_for(app: &SwitcherApp, slot: &str) -> Option<gtk::ListBoxRow> {
@@ -838,7 +784,9 @@ fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
         app.token_entry.set_text(token_a);
         app.add_button.clicked();
         drain_events();
-        let primary_slot = app.selected_account_slot();
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.account_slots().len(), 1);
+        let primary_slot = app.account_slots()[0].clone();
         assert_eq!(
             store.create_attempts(),
             vec![("Primary".to_string(), token_a.to_string())]
@@ -861,6 +809,8 @@ fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
         assert!(feedback.contains("saved in the keyring"));
         assert!(feedback.contains("not been applied"));
         assert!(!window_text(&app).contains(token_a));
+        select_account(&app, &primary_slot);
+        assert_active_account(&app, &primary_slot, "Primary");
 
         let replacement = "sk-fake-slot-A2";
         app.token_entry.set_text(replacement);
@@ -927,7 +877,8 @@ fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
         let names = app2.account_names();
         assert_eq!(names, vec!["Primary", "Backup"]);
         assert_eq!(app2.account_slots().len(), 2);
-        assert_eq!(app2.selected_account_name().as_deref(), Some("Primary"));
+        assert_eq!(app2.selected_account_name(), None);
+        assert!(account_list_widget(&app2).selected_row().is_none());
         assert!(app2
             .account_state_label(&primary_slot)
             .unwrap()
@@ -953,12 +904,9 @@ struct FakeBackendEntry {
 
 struct FakeBackendState {
     entries: BTreeMap<(String, String), FakeBackendEntry>,
-    find_calls: Vec<Vec<(String, String)>>,
     list_calls: Vec<Vec<(String, String)>>,
     store_calls: Vec<(String, Vec<(String, String)>, String, bool)>,
     label_calls: Vec<(Vec<(String, String)>, String)>,
-    find_override: Option<Vec<String>>,
-    find_raw_override: Option<Vec<Vec<u8>>>,
     find_error: Option<KeyringError>,
     store_error: Option<KeyringError>,
     label_error: Option<KeyringError>,
@@ -974,12 +922,9 @@ impl FakeBackend {
         Self {
             state: Arc::new(Mutex::new(FakeBackendState {
                 entries: BTreeMap::new(),
-                find_calls: Vec::new(),
                 list_calls: Vec::new(),
                 store_calls: Vec::new(),
                 label_calls: Vec::new(),
-                find_override: None,
-                find_raw_override: None,
                 find_error: None,
                 store_error: None,
                 label_error: None,
@@ -997,20 +942,6 @@ impl FakeBackend {
         );
     }
 
-    fn with_entry(slot: Slot, secret: &str) -> Self {
-        let backend = Self::new();
-        backend.insert_entry(SECRET_SCHEMA_NAME, slot.as_str(), slot.label(), secret);
-        backend
-    }
-
-    fn set_find_override(&self, values: Option<Vec<String>>) {
-        self.state.lock().unwrap().find_override = values;
-    }
-
-    fn set_find_raw_override(&self, values: Option<Vec<Vec<u8>>>) {
-        self.state.lock().unwrap().find_raw_override = values;
-    }
-
     fn set_find_error(&self, error: Option<KeyringError>) {
         self.state.lock().unwrap().find_error = error;
     }
@@ -1021,10 +952,6 @@ impl FakeBackend {
 
     fn set_label_error(&self, error: Option<KeyringError>) {
         self.state.lock().unwrap().label_error = error;
-    }
-
-    fn find_calls(&self) -> Vec<Vec<(String, String)>> {
-        self.state.lock().unwrap().find_calls.clone()
     }
 
     fn list_calls(&self) -> Vec<Vec<(String, String)>> {
@@ -1066,49 +993,6 @@ impl FakeBackend {
 }
 
 impl KeyringBackend for FakeBackend {
-    fn find_secrets(
-        &mut self,
-        attributes: &[(&'static str, &str)],
-    ) -> Result<Vec<Zeroizing<Vec<u8>>>, KeyringError> {
-        let mut state = self.state.lock().unwrap();
-        let pairs: Vec<(String, String)> = attributes
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-            .collect();
-        state.find_calls.push(pairs.clone());
-        if let Some(error) = state.find_error {
-            return Err(error);
-        }
-        if let Some(values) = &state.find_raw_override {
-            return Ok(values
-                .iter()
-                .map(|value| Zeroizing::new(value.clone()))
-                .collect());
-        }
-        if let Some(values) = &state.find_override {
-            return Ok(values
-                .iter()
-                .map(|value| Zeroizing::new(value.as_bytes().to_vec()))
-                .collect());
-        }
-        let schema = pairs
-            .iter()
-            .find(|(key, _)| key == "xdg:schema")
-            .map(|(_, value)| value.clone());
-        let slot = pairs
-            .iter()
-            .find(|(key, _)| key == "slot")
-            .map(|(_, value)| value.clone());
-        Ok(match (schema, slot) {
-            (Some(schema), Some(slot)) => state
-                .entries
-                .get(&(schema, slot))
-                .map(|entry| vec![Zeroizing::new(entry.secret.as_bytes().to_vec())])
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        })
-    }
-
     fn store_secret(
         &mut self,
         label: &str,
@@ -1220,93 +1104,117 @@ impl KeyringBackend for FakeBackend {
     }
 }
 
-fn backend_attrs(slot: Slot) -> Vec<(String, String)> {
-    slot_attributes(slot)
+fn backend_attrs(slot: &str) -> Vec<(String, String)> {
+    account_attributes(slot)
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
 }
 
 #[test]
-fn keyring_store_uses_schema_attributes_and_label_replaces_and_rejects_ambiguity() {
+fn keyring_store_uses_schema_attributes_and_replaces_only_matching_slot() {
     let (_tmp, _guard) = isolate_env();
     let backend = FakeBackend::new();
     let mut store = SecretServiceStore::with_backend(backend.clone());
 
-    let expected_attrs_a = backend_attrs(Slot::A);
-    let expected_attrs_b = backend_attrs(Slot::B);
     assert_eq!(
-        expected_attrs_a,
+        account_attributes("slot-x"),
+        vec![("xdg:schema", SECRET_SCHEMA_NAME), ("slot", "slot-x"),]
+    );
+    assert_eq!(
+        backend_attrs("slot-x"),
         vec![
             ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
-            ("slot".to_string(), "A".to_string()),
+            ("slot".to_string(), "slot-x".to_string()),
         ]
     );
-    assert_ne!(expected_attrs_a, expected_attrs_b);
 
-    assert_eq!(store.load(Slot::A).unwrap(), None);
-    assert_eq!(backend.find_calls()[0], expected_attrs_a);
+    assert!(store.load_accounts().unwrap().is_empty());
+    assert_eq!(
+        backend.list_calls()[0],
+        vec![("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string())]
+    );
 
-    store.save(Slot::A, TOKENS[0].1).unwrap();
+    let first_slot = store.create_account("Work", TOKENS[0].1).unwrap();
+    assert!(!first_slot.contains("Work"));
+    assert!(!first_slot.contains(TOKENS[0].1));
     let calls = backend.store_calls();
-    assert_eq!(calls[0].0, "OpenCode Go token slot A");
-    assert_eq!(calls[0].1, expected_attrs_a);
+    assert_eq!(calls[0].0, "Work");
+    assert_eq!(calls[0].1, backend_attrs(&first_slot));
     assert_eq!(calls[0].2, TOKENS[0].1);
-    assert!(calls[0].3, "must replace matching item");
-    assert_eq!(
-        store.load(Slot::A).unwrap().as_deref().map(String::as_str),
-        Some(TOKENS[0].1)
-    );
-    assert_eq!(store.load(Slot::B).unwrap(), None);
+    assert!(!calls[0].3, "creating must not replace another item");
 
-    store.save(Slot::B, TOKENS[1].1).unwrap();
+    let accounts = store.load_accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].slot, first_slot);
+    assert_eq!(accounts[0].name, "Work");
+    assert_eq!(accounts[0].token.as_str(), TOKENS[0].1);
+
+    let second_slot = store.create_account("Backup", TOKENS[1].1).unwrap();
+    assert_ne!(second_slot, first_slot);
+    store
+        .update_account_token(&first_slot, "Work", Some(TOKENS[0].1), "sk-replacement-A")
+        .unwrap();
     let calls = backend.store_calls();
-    assert_eq!(calls[1].0, "OpenCode Go token slot B");
-    assert_eq!(calls[1].1, expected_attrs_b);
-    assert_eq!(
-        store.load(Slot::A).unwrap().as_deref().map(String::as_str),
-        Some(TOKENS[0].1)
-    );
-    assert_eq!(
-        store.load(Slot::B).unwrap().as_deref().map(String::as_str),
-        Some(TOKENS[1].1)
-    );
-
-    store.save(Slot::A, "sk-replacement-A").unwrap();
-    assert_eq!(
-        store.load(Slot::A).unwrap().as_deref().map(String::as_str),
-        Some("sk-replacement-A")
-    );
+    let last = calls.last().unwrap();
+    assert_eq!(last.0, "Work");
+    assert_eq!(last.1, backend_attrs(&first_slot));
+    assert_eq!(last.2, "sk-replacement-A");
+    assert!(last.3, "updating must replace only the matching slot item");
+    let accounts = store.load_accounts().unwrap();
+    let by_slot: BTreeMap<&str, (&str, &str)> = accounts
+        .iter()
+        .map(|account| {
+            (
+                account.slot.as_str(),
+                (account.name.as_str(), account.token.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(by_slot[first_slot.as_str()], ("Work", "sk-replacement-A"));
+    assert_eq!(by_slot[second_slot.as_str()], ("Backup", TOKENS[1].1));
     assert_eq!(backend.entries().len(), 2);
-    assert_eq!(
-        store.load(Slot::B).unwrap().as_deref().map(String::as_str),
-        Some(TOKENS[1].1)
-    );
-
-    backend.set_find_override(Some(vec![
-        "sk-first-private".to_string(),
-        "sk-second-private".to_string(),
-    ]));
-    assert_eq!(store.load(Slot::A), Err(KeyringError::Failed));
-    let calls_before = backend.store_calls().len();
-    assert_eq!(
-        store.save(Slot::A, "sk-third-private"),
-        Err(KeyringError::Failed)
-    );
-    assert_eq!(backend.store_calls().len(), calls_before);
-    backend.set_find_override(None);
 
     let attempts_before = backend.store_calls().len();
-    assert_eq!(store.save(Slot::A, "bad token"), Err(KeyringError::Failed));
+    assert_eq!(
+        store
+            .update_account_token(&first_slot, "Work", Some(TOKENS[0].1), "sk-stale")
+            .unwrap_err(),
+        KeyringError::Failed
+    );
+    assert_eq!(
+        store
+            .update_account_token(&first_slot, "Other", Some("sk-replacement-A"), "sk-stale")
+            .unwrap_err(),
+        KeyringError::Failed
+    );
+    assert_eq!(
+        store.create_account("Fresh", "bad token").unwrap_err(),
+        KeyringError::Failed
+    );
+    assert_eq!(
+        store
+            .update_account_token(&first_slot, "Work", Some("sk-replacement-A"), "bad token")
+            .unwrap_err(),
+        KeyringError::Failed
+    );
     assert_eq!(backend.store_calls().len(), attempts_before);
 
     backend.set_store_error(Some(KeyringError::Locked));
-    assert_eq!(store.save(Slot::A, TOKENS[0].1), Err(KeyringError::Locked));
+    assert_eq!(
+        store.create_account("Blocked", TOKENS[1].1).unwrap_err(),
+        KeyringError::Locked
+    );
+    assert_eq!(
+        store
+            .update_account_token(&first_slot, "Work", Some("sk-replacement-A"), TOKENS[1].1)
+            .unwrap_err(),
+        KeyringError::Locked
+    );
     backend.set_store_error(None);
 
     backend.set_find_error(Some(KeyringError::Unavailable));
-    assert_eq!(store.load(Slot::A), Err(KeyringError::Unavailable));
-    assert_eq!(store.load(Slot::B), Err(KeyringError::Unavailable));
+    assert_eq!(store.load_accounts().err(), Some(KeyringError::Unavailable));
     backend.set_find_error(None);
 
     for error in [
@@ -1338,16 +1246,17 @@ fn scroll_ancestor(widget: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
 fn primary_apply_footer_is_visible_focusable_and_outside_the_scroller() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]);
+        let store = FakeStore::with_accounts(&[("u-1", "Alpha", TOKENS[0].1)]);
         let dispatch = Arc::new(FakeDispatch::new(make_report(
             FleetResult::Updated,
             Vec::new(),
         )));
         let app = make_app(store, dispatch);
         let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "u-1");
         app.select_all_check.clicked();
         drain_events();
-        show_app(&app);
         pump_until(
             || {
                 app.window.is_realized()
@@ -1411,7 +1320,7 @@ fn primary_apply_footer_is_visible_focusable_and_outside_the_scroller() {
 fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]);
+        let store = FakeStore::with_accounts(&[("u-1", "Alpha", TOKENS[0].1)]);
         store.set_load_failure(Some(KeyringError::Locked));
         let app = make_app(store.clone(), Arc::new(FakeDispatch::default()));
         let _window_guard = WindowGuard(app.window.clone());
@@ -1429,7 +1338,7 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         assert!(!window_text(&app).contains(TOKENS[0].1));
         assert!(app.account_slots().is_empty());
         assert!(account_rows(&app).is_empty());
-        assert!(app.account_state_label("A").is_none());
+        assert!(app.account_state_label("u-1").is_none());
         assert_eq!(app.selected_account_slot(), "");
         assert_eq!(app.selected_account_name(), None);
         assert_eq!(app.apply_button.label().as_deref(), Some("Apply…"));
@@ -1440,14 +1349,19 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         store.set_load_failure(None);
         app.retry_button.clicked();
         drain_events();
-        assert_eq!(app.account_slots(), vec!["A"]);
-        assert_eq!(app.account_names(), vec!["Slot A"]);
+        assert_eq!(app.account_slots(), vec!["u-1"]);
+        assert_eq!(app.account_names(), vec!["Alpha"]);
         assert_eq!(
-            app.account_state_label("A").unwrap().text().as_str(),
+            app.account_state_label("u-1").unwrap().text().as_str(),
             "Saved in keyring"
         );
-        assert!(app.account_state_label("B").is_none());
-        assert_eq!(app.selected_account_slot(), "A");
+        assert!(app.account_state_label("u-2").is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(app
+            .apply_hint
+            .text()
+            .to_lowercase()
+            .contains("choose an account"));
         assert!(!gtk::prelude::WidgetExt::is_visible(&app.keyring_message));
         assert!(!gtk::prelude::WidgetExt::is_visible(&app.retry_button));
         assert!(app.add_button.is_sensitive());
@@ -1487,12 +1401,12 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         drop(_window_guard_failed);
 
         let bad_store = FakeStore::new();
-        bad_store.insert_account("A", "Slot A", "not a valid token private");
+        bad_store.insert_account("u-bad", "Broken", "not a valid token private");
         let app3 = make_app(bad_store, Arc::new(FakeDispatch::default()));
         let _window_guard3 = WindowGuard(app3.window.clone());
         show_app(&app3);
         assert_eq!(
-            app3.account_state_label("A").unwrap().text().as_str(),
+            app3.account_state_label("u-bad").unwrap().text().as_str(),
             "Invalid stored value"
         );
         assert!(app3
@@ -1502,6 +1416,10 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
             .contains("invalid"));
         assert!(!window_text(&app3).contains("not a valid token private"));
         assert!(app3.add_button.is_sensitive());
+        assert_eq!(app3.selected_account_slot(), "");
+        assert!(!app3.update_button.is_sensitive());
+        select_account(&app3, "u-bad");
+        assert_active_account(&app3, "u-bad", "Broken");
         assert!(app3.update_button.is_sensitive());
         app3.select_all_check.clicked();
         drain_events();
@@ -1517,7 +1435,7 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         app3.update_button.clicked();
         drain_events();
         assert_eq!(
-            app3.account_state_label("A").unwrap().text().as_str(),
+            app3.account_state_label("u-bad").unwrap().text().as_str(),
             "Saved in keyring"
         );
         assert!(app3.apply_button.is_sensitive());
@@ -1537,12 +1455,12 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
             fail_store.create_attempts(),
             vec![("Backup".to_string(), TOKENS[1].1.to_string())]
         );
-        assert!(fail_store.account_entry("A").is_none());
-        assert!(fail_store.account_entry("B").is_none());
+        assert!(fail_store.account_entry("u-0").is_none());
+        assert!(fail_store.account_entry("u-1").is_none());
         assert!(app4.account_slots().is_empty());
         assert!(account_rows(&app4).is_empty());
         assert_eq!(app4.selected_account_slot(), "");
-        assert!(app4.account_state_label("A").is_none());
+        assert!(app4.account_state_label("u-0").is_none());
         assert_eq!(app4.token_entry.text().as_str(), "");
         let joined = window_text(&app4);
         assert!(!joined.contains(TOKENS[1].1));
@@ -1555,11 +1473,14 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         app4.token_entry.set_text(TOKENS[1].1);
         app4.add_button.clicked();
         drain_events();
-        let backup_slot = app4.selected_account_slot();
+        assert_eq!(app4.selected_account_slot(), "");
+        assert_eq!(app4.account_slots().len(), 1);
+        let backup_slot = app4.account_slots()[0].clone();
         assert_eq!(
             fail_store.account_entry(&backup_slot).map(|entry| entry.1),
             Some(TOKENS[1].1.to_string())
         );
+        select_account(&app4, &backup_slot);
         assert_active_account(&app4, &backup_slot, "Backup");
         assert_eq!(
             app4.account_state_label(&backup_slot)
@@ -1575,7 +1496,10 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
 fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1), (Slot::B, TOKENS[1].1)]);
+        let store = FakeStore::with_accounts(&[
+            ("u-alpha", "Alpha", TOKENS[0].1),
+            ("u-bravo", "Bravo", TOKENS[1].1),
+        ]);
         let report = make_report(
             FleetResult::Updated,
             vec![
@@ -1587,6 +1511,7 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         let app = make_app(store, dispatch.clone());
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        select_account(&app, "u-alpha");
         app.device_checks[&DeviceId::Hexatron].set_active(true);
         app.device_checks[&DeviceId::Windows].set_active(true);
         app.username_entries[&DeviceId::Windows].set_text("alice");
@@ -1596,7 +1521,7 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         assert!(app
             .apply_hint
             .text()
-            .contains("Ready to apply \"Slot A\" to 2 selected device(s)"));
+            .contains("Ready to apply \"Alpha\" to 2 selected device(s)"));
         assert_eq!(dispatch.call_count(), 0);
 
         app.apply_button.clicked();
@@ -1607,7 +1532,8 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("Slot A"));
+        assert!(joined.contains("Alpha"));
+        assert!(!joined.contains("Bravo"));
         assert!(joined.contains("Hexatron — 192.168.1.31"));
         assert!(joined.contains("Windows — 192.168.1.42"));
         assert!(joined.contains("alice"));
@@ -1670,8 +1596,8 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         app.apply_button.clicked();
         drain_events();
         let _dialog = app.confirm_dialog().expect("confirmation dialog");
-        select_account(&app, "B");
-        assert_active_account(&app, "B", "Slot B");
+        select_account(&app, "u-bravo");
+        assert_active_account(&app, "u-bravo", "Bravo");
         _dialog.response(gtk::ResponseType::Ok);
         drain_events();
         assert_eq!(dispatch.call_count(), 1);
@@ -1687,7 +1613,10 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
 fn all_and_subset_selection_keep_separate_windows_usernames_and_no_phantom_slot() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1), (Slot::B, TOKENS[1].1)]);
+        let store = FakeStore::with_accounts(&[
+            ("u-alpha", "Alpha", TOKENS[0].1),
+            ("u-bravo", "Bravo", TOKENS[1].1),
+        ]);
         let dispatch = Arc::new(FakeDispatch::new(make_report(
             FleetResult::Updated,
             ALL_IDS.iter().map(|id| updated_device(*id)).collect(),
@@ -1695,6 +1624,7 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_no_phantom_slot(
         let app = make_app(store, dispatch.clone());
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        select_account(&app, "u-alpha");
         app.select_all_check.clicked();
         drain_events();
         assert!(app.select_all_check.is_active());
@@ -1702,7 +1632,7 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_no_phantom_slot(
         assert!(app
             .apply_hint
             .text()
-            .contains("Ready to apply \"Slot A\" to 6 selected device(s)"));
+            .contains("Ready to apply \"Alpha\" to 6 selected device(s)"));
         app.username_entries[&DeviceId::Unnamed].set_text("carol");
         app.username_entries[&DeviceId::MacBookNeo].set_text("dave");
         app.apply_button.clicked();
@@ -1766,15 +1696,16 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_no_phantom_slot(
         app.username_entries[&DeviceId::Hexatron].set_text("unused");
         app.username_entries[&DeviceId::Windows].set_text("bob");
         drain_events();
-        select_account(&app, "B");
-        assert_active_account(&app, "B", "Slot B");
+        select_account(&app, "u-bravo");
+        assert_active_account(&app, "u-bravo", "Bravo");
         app.apply_button.clicked();
         drain_events();
         let dialog = app.confirm_dialog().expect("dialog");
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("Slot B"));
+        assert!(joined.contains("Bravo"));
+        assert!(!joined.contains("Alpha"));
         assert!(joined.contains("Windows — 192.168.1.42"));
         assert!(joined.contains("Windows (.77) — 192.168.1.77"));
         assert!(!joined.contains("MacBook Neo"));
@@ -1808,14 +1739,16 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_no_phantom_slot(
 
         let single_dispatch = Arc::new(FakeDispatch::default());
         let single_app = make_app(
-            FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]),
+            FakeStore::with_accounts(&[("u-solo", "Solo", TOKENS[0].1)]),
             single_dispatch.clone(),
         );
         let _single_guard = WindowGuard(single_app.window.clone());
         show_app(&single_app);
-        assert_eq!(single_app.account_slots(), vec!["A"]);
-        assert!(account_row_for(&single_app, "B").is_none());
-        assert_active_account(&single_app, "A", "Slot A");
+        assert_eq!(single_app.account_slots(), vec!["u-solo"]);
+        assert!(account_row_for(&single_app, "u-bravo").is_none());
+        assert_eq!(single_app.selected_account_slot(), "");
+        select_account(&single_app, "u-solo");
+        assert_active_account(&single_app, "u-solo", "Solo");
         single_app.select_all_check.clicked();
         drain_events();
         assert!(single_app.apply_button.is_sensitive());
@@ -1844,7 +1777,7 @@ fn grid_text(grid: &gtk::Grid, column: i32, row: i32) -> String {
 fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_clear() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]);
+        let store = FakeStore::with_accounts(&[("u-1", "Alpha", TOKENS[0].1)]);
         let hex_clients = Clients {
             pi: client(Status::Updated, Reason::Updated),
             gentle_shell: client(Status::Skipped, Reason::ProfileMissing),
@@ -1883,6 +1816,7 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
         let app = make_app(store, dispatch.clone());
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        select_account(&app, "u-1");
         app.select_all_check.clicked();
         drain_events();
         app.apply_button.clicked();
@@ -1987,12 +1921,13 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
 fn dispatch_errors_invalid_input_failed_and_no_profiles_are_truthful_and_safe() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]);
+        let store = FakeStore::with_accounts(&[("u-1", "Alpha", TOKENS[0].1)]);
         let dispatch = Arc::new(FakeDispatch::new(empty_report()));
         dispatch.set_error(true);
         let app = make_app(store, dispatch.clone());
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        select_account(&app, "u-1");
         app.device_checks[&DeviceId::Hexatron].set_active(true);
         drain_events();
 
@@ -2077,7 +2012,10 @@ fn dispatch_errors_invalid_input_failed_and_no_profiles_are_truthful_and_safe() 
 fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_results() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1), (Slot::B, TOKENS[1].1)]);
+        let store = FakeStore::with_accounts(&[
+            ("u-alpha", "Alpha", TOKENS[0].1),
+            ("u-bravo", "Bravo", TOKENS[1].1),
+        ]);
         let gate = Arc::new(Gate::default());
         let returned = Arc::new(AtomicBool::new(false));
         let dispatch = Arc::new(FakeDispatch::new(make_report(
@@ -2092,6 +2030,7 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         let app = make_app(store.clone(), dispatch.clone());
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        select_account(&app, "u-alpha");
         app.device_checks[&DeviceId::Hexatron].set_active(true);
         app.device_checks[&DeviceId::Windows].set_active(true);
         app.username_entries[&DeviceId::Windows].set_text("alice");
@@ -2146,17 +2085,16 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         app.rename_button.clicked();
         app.select_all_check.clicked();
         app.device_checks[&DeviceId::MacMini].set_active(true);
-        select_account(&app, "B");
+        select_account(&app, "u-bravo");
         app.username_entries[&DeviceId::Windows].set_text("mallory");
         drain_events();
         assert_eq!(dispatch.call_count(), 1);
-        assert!(store.save_attempts().is_empty());
         assert_eq!(store.total_write_attempts(), 0);
         assert!(app.confirm_dialog().is_none());
         assert!(!app.device_checks[&DeviceId::MacMini].is_active());
         assert!(app.device_checks[&DeviceId::Hexatron].is_active());
         assert!(app.device_checks[&DeviceId::Windows].is_active());
-        assert_active_account(&app, "A", "Slot A");
+        assert_active_account(&app, "u-alpha", "Alpha");
         assert_eq!(
             app.username_entries[&DeviceId::Windows].text().as_str(),
             "alice"
@@ -2327,7 +2265,7 @@ impl Dispatcher for RealFleetDispatch {
 }
 
 #[test]
-fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_subset() {
+fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo_and_subset() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let tmp = tempfile::tempdir().unwrap();
@@ -2356,22 +2294,28 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
             local_addresses: vec!["192.168.1.149".to_string()],
             ssh: ssh.clone(),
         });
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1), (Slot::B, TOKENS[1].1)]);
+        let store = FakeStore::with_accounts(&[
+            ("u-alpha", "Alpha", TOKENS[0].1),
+            ("u-bravo", "Bravo", TOKENS[1].1),
+        ]);
         let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatcher);
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        select_account(&app, "u-alpha");
         app.select_all_check.clicked();
         drain_events();
         assert!(app
             .apply_hint
             .text()
-            .contains("Ready to apply \"Slot A\" to 6 selected device(s)"));
+            .contains("Ready to apply \"Alpha\" to 6 selected device(s)"));
         app.apply_button.clicked();
         drain_events();
         let dialog = app.confirm_dialog().expect("dialog");
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
+        assert!(joined.contains("Alpha"));
+        assert!(!joined.contains("Bravo"));
         for target in [
             "Hexatron — 192.168.1.31",
             "Windows — 192.168.1.42",
@@ -2384,7 +2328,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         }
         assert!(!joined.contains("192.168.1.60"));
         dialog.response(gtk::ResponseType::Ok);
-        pump_until(|| !app.running(), "real fleet A full dispatch");
+        pump_until(|| !app.running(), "real fleet Alpha full dispatch");
         assert!(app.result_summary.text().contains("Complete"));
         let expected_device_cells = [
             "Hexatron — 192.168.1.31 — SSH at 192.168.1.31",
@@ -2453,15 +2397,16 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         };
         assert_all_homes(TOKENS[0].1);
 
-        select_account(&app, "B");
-        assert_active_account(&app, "B", "Slot B");
+        select_account(&app, "u-bravo");
+        assert_active_account(&app, "u-bravo", "Bravo");
         app.apply_button.clicked();
         drain_events();
         let dialog = app.confirm_dialog().expect("dialog");
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("Slot B"));
+        assert!(joined.contains("Bravo"));
+        assert!(!joined.contains("Alpha"));
         for target in [
             "Hexatron — 192.168.1.31",
             "Windows — 192.168.1.42",
@@ -2473,13 +2418,14 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
             assert!(joined.contains(target));
         }
         dialog.response(gtk::ResponseType::Ok);
-        pump_until(|| !app.running(), "real fleet B full dispatch");
+        pump_until(|| !app.running(), "real fleet Bravo full dispatch");
         assert!(app.result_summary.text().contains("Complete"));
         assert_six_updated();
         assert_eq!(ssh.lock().unwrap().calls.len(), 10);
         assert_all_homes(TOKENS[1].1);
 
-        select_account(&app, "A");
+        select_account(&app, "u-alpha");
+        assert_active_account(&app, "u-alpha", "Alpha");
         app.select_all_check.clicked();
         drain_events();
         assert!(app.device_checks.values().all(|check| !check.is_active()));
@@ -2492,7 +2438,8 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         let mut texts = Vec::new();
         collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
         let joined = texts.join("\n");
-        assert!(joined.contains("Slot A"));
+        assert!(joined.contains("Alpha"));
+        assert!(!joined.contains("Bravo"));
         assert!(joined.contains("Windows — 192.168.1.42"));
         assert!(!joined.contains("Windows (.77)"));
         assert!(!joined.contains("MacBook Neo"));
@@ -2531,17 +2478,26 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
 #[test]
 fn keyring_store_rejects_invalid_utf8_and_has_no_plaintext_fallback() {
     let (tmp, _guard) = isolate_env();
-    let backend = FakeBackend::with_entry(Slot::A, TOKENS[0].1);
+    let backend = OrderedBackend::new(vec![OrderedBackend::account("slot-1", "One", TOKENS[0].1)]);
     let mut store = SecretServiceStore::with_backend(backend.clone());
-    assert_eq!(
-        store.load(Slot::A).unwrap().as_deref().map(String::as_str),
-        Some(TOKENS[0].1)
-    );
-    backend.set_find_raw_override(Some(vec![vec![0xff, 0xfe, 0x00]]));
-    assert_eq!(store.load(Slot::A), Err(KeyringError::Failed));
-    backend.set_find_raw_override(Some(vec![b"sk-first".to_vec(), b"sk-second".to_vec()]));
-    assert_eq!(store.load(Slot::A), Err(KeyringError::Failed));
-    backend.set_find_raw_override(None);
+    let accounts = store.load_accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].token.as_str(), TOKENS[0].1);
+    assert_eq!(backend.store_calls(), 0);
+    assert_eq!(backend.label_calls(), 0);
+
+    let invalid = OrderedBackend::new(vec![OrderedItem {
+        label: "Invalid UTF-8".to_string(),
+        attributes: vec![
+            ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
+            ("slot".to_string(), "slot-2".to_string()),
+        ],
+        secret: vec![0xff, 0xfe, 0x00],
+    }]);
+    let mut store = SecretServiceStore::with_backend(invalid.clone());
+    assert_eq!(store.load_accounts().err(), Some(KeyringError::Failed));
+    assert_eq!(invalid.store_calls(), 0);
+    assert_eq!(invalid.label_calls(), 0);
 
     fn walk(root: &Path, out: &mut Vec<PathBuf>) {
         if let Ok(entries) = fs::read_dir(root) {
@@ -2561,17 +2517,22 @@ fn keyring_store_rejects_invalid_utf8_and_has_no_plaintext_fallback() {
 }
 
 #[test]
-fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_rejects() {
+fn keyring_store_supports_named_accounts_renames_and_safe_rejects() {
     let (_tmp, _guard) = isolate_env();
     let backend = FakeBackend::new();
     backend.insert_entry(
         SECRET_SCHEMA_NAME,
-        "A",
-        "OpenCode Go token slot A",
+        "slot-a",
+        "OpenCode Go token slot slot-a",
         TOKENS[0].1,
     );
-    backend.insert_entry(SECRET_SCHEMA_NAME, "B", "", TOKENS[1].1);
-    backend.insert_entry("org.example.foreign", "A", "Foreign", "sk-foreign-private");
+    backend.insert_entry(SECRET_SCHEMA_NAME, "slot-b", "", TOKENS[1].1);
+    backend.insert_entry(
+        "org.example.foreign",
+        "slot-a",
+        "Foreign",
+        "sk-foreign-private",
+    );
     let mut store = SecretServiceStore::with_backend(backend.clone());
 
     let accounts = store.load_accounts().expect("load named accounts");
@@ -2579,26 +2540,34 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
         backend.list_calls()[0],
         vec![("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string())]
     );
-    let summary: Vec<(&str, &str, Option<&str>)> = accounts
+    let summary: Vec<(&str, &str, &str)> = accounts
         .iter()
         .map(|account| {
             (
                 account.slot.as_str(),
                 account.name.as_str(),
-                account.token.as_ref().map(|token| token.as_str()),
+                account.token.as_str(),
             )
         })
         .collect();
     assert_eq!(
         summary,
         vec![
-            ("A", "Slot A", Some(TOKENS[0].1)),
-            ("B", "Slot B", Some(TOKENS[1].1)),
+            ("slot-a", "Saved account 1", TOKENS[0].1),
+            ("slot-b", "Saved account 2", TOKENS[1].1),
         ]
     );
-    assert_eq!(default_account_name("A"), "Slot A");
-    assert_eq!(default_account_name("B"), "Slot B");
     assert!(!window_safe_secrets(&accounts).contains("sk-foreign-private"));
+    assert_eq!(backend.store_calls().len(), 0);
+    assert_eq!(backend.label_calls().len(), 0);
+    assert_eq!(
+        backend.label_of(SECRET_SCHEMA_NAME, "slot-a").as_deref(),
+        Some("OpenCode Go token slot slot-a")
+    );
+    assert_eq!(
+        backend.label_of(SECRET_SCHEMA_NAME, "slot-b").as_deref(),
+        Some("")
+    );
 
     assert_eq!(
         normalize_account_name("  Viaje ñandú  ").unwrap(),
@@ -2620,8 +2589,8 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
     );
 
     let work_slot = store.create_account("Work", "sk-fake-work").unwrap();
-    assert_ne!(work_slot, "A");
-    assert_ne!(work_slot, "B");
+    assert_ne!(work_slot, "slot-a");
+    assert_ne!(work_slot, "slot-b");
     assert!(!work_slot.contains("Work"));
     assert!(!work_slot.contains("sk-fake-work"));
     let personal_slot = store
@@ -2666,27 +2635,34 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
 
     let accounts = store.load_accounts().unwrap();
     assert_eq!(accounts.len(), 5);
+    let loaded: BTreeMap<&str, (&str, &str)> = accounts
+        .iter()
+        .map(|account| {
+            (
+                account.slot.as_str(),
+                (account.name.as_str(), account.token.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(loaded["slot-a"], ("Saved account 1", TOKENS[0].1));
+    assert_eq!(loaded["slot-b"], ("Saved account 2", TOKENS[1].1));
+    assert_eq!(loaded[work_slot.as_str()], ("Work", "sk-fake-work"));
     assert_eq!(
-        accounts
-            .iter()
-            .map(|account| (account.slot.as_str(), account.name.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            ("A", "Slot A"),
-            ("B", "Slot B"),
-            (work_slot.as_str(), "Work"),
-            (personal_slot.as_str(), "Personal"),
-            (unicode_slot.as_str(), "Viaje ñandú"),
-        ]
+        loaded[personal_slot.as_str()],
+        ("Personal", "sk-fake-personal")
     );
     assert_eq!(
-        backend.label_of("org.example.foreign", "A").as_deref(),
+        loaded[unicode_slot.as_str()],
+        ("Viaje ñandú", "sk-fake-viaje")
+    );
+    assert_eq!(
+        backend.label_of("org.example.foreign", "slot-a").as_deref(),
         Some("Foreign")
     );
     assert_eq!(
         backend
             .entries()
-            .get(&("org.example.foreign".to_string(), "A".to_string()))
+            .get(&("org.example.foreign".to_string(), "slot-a".to_string()))
             .map(String::as_str),
         Some("sk-foreign-private")
     );
@@ -2714,14 +2690,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
         .map(|account| {
             (
                 account.slot.as_str(),
-                (
-                    account.name.as_str(),
-                    account
-                        .token
-                        .as_ref()
-                        .map(|token| token.as_str())
-                        .unwrap_or(""),
-                ),
+                (account.name.as_str(), account.token.as_str()),
             )
         })
         .collect();
@@ -2734,7 +2703,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
         names[unicode_slot.as_str()],
         ("Viaje ñandú", "sk-fake-viaje")
     );
-    assert_eq!(names["B"], ("Slot B", TOKENS[1].1));
+    assert_eq!(names["slot-b"], ("Saved account 2", TOKENS[1].1));
 
     store
         .update_account_token(&work_slot, "Trabajo", None, "sk-fake-work-2")
@@ -2761,14 +2730,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
         .map(|account| {
             (
                 account.slot.as_str(),
-                (
-                    account.name.as_str(),
-                    account
-                        .token
-                        .as_ref()
-                        .map(|token| token.as_str())
-                        .unwrap_or(""),
-                ),
+                (account.name.as_str(), account.token.as_str()),
             )
         })
         .collect();
@@ -2789,6 +2751,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
         "Bad\nName",
         "Bad\u{202e}Name",
         "Bad\u{200b}Name",
+        "OpenCode Go token slot A",
         &"x".repeat(ACCOUNT_NAME_MAX_CHARS + 1),
     ] {
         assert_eq!(
@@ -2856,11 +2819,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
     let accounts = store.load_accounts().unwrap();
     for account in &accounts {
         let name = &account.name;
-        let token = account
-            .token
-            .as_ref()
-            .map(|token| token.as_str())
-            .unwrap_or("");
+        let token = account.token.as_str();
         assert!(!name.contains(token));
         assert!(!name.contains("sk-fake"));
     }
@@ -2878,7 +2837,7 @@ fn keyring_store_supports_named_accounts_legacy_defaults_renames_and_safe_reject
 fn window_safe_secrets(accounts: &[StoredAccount]) -> String {
     accounts
         .iter()
-        .filter_map(|account| account.token.as_ref().map(|token| token.as_str()))
+        .map(|account| account.token.as_str())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -2959,6 +2918,9 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
             Some("sk-fake-gamma".to_string())
         );
 
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_list_widget(&app).selected_row().is_none());
+        select_account(&app, &alpha_slot);
         assert_active_account(&app, &alpha_slot, "Alpha");
         select_account(&app, &beta_slot);
         assert_active_account(&app, &beta_slot, "Trabajo ñandú");
@@ -3128,10 +3090,9 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
         );
         assert!(!window_text(&app2).contains("Slot A"));
         assert!(!window_text(&app2).contains("Slot B"));
-        assert_eq!(
-            app2.selected_account_name().as_deref(),
-            Some("Alpha Renacida ñ")
-        );
+        assert_eq!(app2.selected_account_name(), None);
+        assert_eq!(app2.selected_account_slot(), "");
+        assert!(account_list_widget(&app2).selected_row().is_none());
         let joined2 = window_text(&app2);
         for secret in [
             "sk-fake-alpha-2",
@@ -3164,7 +3125,7 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
 }
 
 #[test]
-fn empty_real_store_shows_prompt_without_phantom_accounts_and_add_selects_first() {
+fn empty_real_store_shows_prompt_without_phantom_accounts_and_add_does_not_select() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let backend = FakeBackend::new();
@@ -3209,21 +3170,31 @@ fn empty_real_store_shows_prompt_without_phantom_accounts_and_add_selects_first(
         app.token_entry.set_text("sk-fake-first");
         app.add_button.clicked();
         drain_events();
-        let first_slot = app.selected_account_slot();
-        assert!(!first_slot.is_empty());
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_list_widget(&app).selected_row().is_none());
         assert_eq!(app.account_names(), vec!["First"]);
-        assert_active_account(&app, &first_slot, "First");
+        let first_slot = app.account_slots()[0].clone();
         assert_eq!(
             backend.label_of(SECRET_SCHEMA_NAME, &first_slot).as_deref(),
             Some("First")
         );
+        assert!(app
+            .apply_hint
+            .text()
+            .to_lowercase()
+            .contains("choose an account"));
+        assert!(!app.apply_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        select_account(&app, &first_slot);
+        assert_active_account(&app, &first_slot, "First");
         assert!(app.apply_button.is_sensitive());
         assert!(dispatch.calls().is_empty());
     });
 }
 
 #[test]
-fn native_account_list_selects_third_then_another_by_keyboard_and_click_with_confirm_name() {
+fn native_account_list_selects_by_keyboard_and_click_with_confirm_name() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let store = FakeStore::new();
@@ -3254,7 +3225,17 @@ fn native_account_list_selects_third_then_another_by_keyboard_and_click_with_con
         assert_eq!(list.selection_mode(), gtk::SelectionMode::Single);
         assert!(list.activates_on_single_click());
         assert_eq!(account_rows(&app).len(), 3);
-        assert_active_account(&app, "u-1", "Alpha");
+        assert!(list.selected_row().is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_rows_no_active(&app));
+        assert!(!app.apply_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        assert!(app
+            .apply_hint
+            .text()
+            .to_lowercase()
+            .contains("choose an account"));
 
         list.grab_focus();
         drain_events();
@@ -3264,6 +3245,9 @@ fn native_account_list_selects_third_then_another_by_keyboard_and_click_with_con
                 .map(|widget| widget.clone().upcast::<gtk::Widget>()),
             Some(list.clone().upcast::<gtk::Widget>())
         );
+        assert!(list.selected_row().is_none());
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        assert_active_account(&app, "u-1", "Alpha");
         send_key(&app, gtk::gdk::keys::constants::Down);
         assert_active_account(&app, "u-2", "Bravo");
         send_key(&app, gtk::gdk::keys::constants::Down);
@@ -3278,7 +3262,7 @@ fn native_account_list_selects_third_then_another_by_keyboard_and_click_with_con
             .unwrap_or_default()
             .contains("Charlie"));
 
-        select_account(&app, "u-2");
+        click_account_row(&app, "u-2");
         assert_active_account(&app, "u-2", "Bravo");
         for (row, name) in account_rows(&app).iter().zip(["Alpha", "Bravo", "Charlie"]) {
             let labels = row_labels(row);
@@ -3326,8 +3310,8 @@ fn selection_survives_add_rename_and_reload_by_stable_slot_without_phantom() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let backend = FakeBackend::new();
-        backend.insert_entry(SECRET_SCHEMA_NAME, "A", "Work", TOKENS[0].1);
-        backend.insert_entry(SECRET_SCHEMA_NAME, "B", "Backup", TOKENS[1].1);
+        backend.insert_entry(SECRET_SCHEMA_NAME, "u-1", "Work", TOKENS[0].1);
+        backend.insert_entry(SECRET_SCHEMA_NAME, "u-2", "Backup", TOKENS[1].1);
         backend.insert_entry(SECRET_SCHEMA_NAME, "u-9", "Gamma", "sk-fake-gamma");
         let store = SecretServiceStore::with_backend(backend.clone());
         let dispatch = Arc::new(FakeDispatch::default());
@@ -3335,8 +3319,10 @@ fn selection_survives_add_rename_and_reload_by_stable_slot_without_phantom() {
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
 
-        assert_eq!(app.account_slots(), vec!["A", "B", "u-9"]);
-        assert_active_account(&app, "A", "Work");
+        assert_eq!(app.account_slots(), vec!["u-1", "u-2", "u-9"]);
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert!(account_rows_no_active(&app));
         select_account(&app, "u-9");
         assert_active_account(&app, "u-9", "Gamma");
 
@@ -3377,25 +3363,30 @@ fn selection_survives_add_rename_and_reload_by_stable_slot_without_phantom() {
         assert_eq!(app.account_slots().len(), 4);
         assert_active_account(&app, "u-9", "Gamma External");
         assert_eq!(dispatch.call_count(), 0);
-        assert_eq!(backend.secret("A").as_deref(), Some(TOKENS[0].1));
-        assert_eq!(backend.secret("B").as_deref(), Some(TOKENS[1].1));
+        assert_eq!(backend.secret("u-1").as_deref(), Some(TOKENS[0].1));
+        assert_eq!(backend.secret("u-2").as_deref(), Some(TOKENS[1].1));
         assert_eq!(backend.secret("u-9").as_deref(), Some("sk-fake-gamma"));
     });
 }
 
 #[test]
-fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_store() {
+fn legacy_auto_labeled_blank_entries_keep_identity_and_label_only_rename_with_real_store() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let backend = FakeBackend::new();
         backend.insert_entry(
             SECRET_SCHEMA_NAME,
-            "A",
-            "OpenCode Go token slot A",
+            "slot-a",
+            "OpenCode Go token slot slot-a",
             TOKENS[0].1,
         );
-        backend.insert_entry(SECRET_SCHEMA_NAME, "B", "", TOKENS[1].1);
-        backend.insert_entry("org.example.other", "A", "Foreign", "sk-foreign-private");
+        backend.insert_entry(SECRET_SCHEMA_NAME, "slot-b", "", TOKENS[1].1);
+        backend.insert_entry(
+            "org.example.other",
+            "slot-a",
+            "Foreign",
+            "sk-foreign-private",
+        );
         let store = SecretServiceStore::with_backend(backend.clone());
         let dispatch = Arc::new(FakeDispatch::new(make_report(
             FleetResult::Updated,
@@ -3405,14 +3396,19 @@ fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_st
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
 
-        assert_eq!(app.account_slots(), vec!["A", "B"]);
-        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
+        assert_eq!(app.account_slots(), vec!["slot-a", "slot-b"]);
         assert_eq!(
-            app.account_state_label("A").unwrap().text().as_str(),
+            app.account_names(),
+            vec!["Saved account 1", "Saved account 2"]
+        );
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert_eq!(
+            app.account_state_label("slot-a").unwrap().text().as_str(),
             "Saved in keyring"
         );
         assert_eq!(
-            app.account_state_label("B").unwrap().text().as_str(),
+            app.account_state_label("slot-b").unwrap().text().as_str(),
             "Saved in keyring"
         );
         let text = window_text(&app);
@@ -3420,8 +3416,12 @@ fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_st
         assert!(!text.contains(TOKENS[1].1));
         assert!(!text.contains("sk-foreign-private"));
         assert!(!text.contains("Foreign"));
+        assert!(!text.contains("slot-a"));
+        assert!(!text.contains("slot-b"));
         assert_eq!(backend.label_calls().len(), 0);
         assert_eq!(backend.store_calls().len(), 0);
+        select_account(&app, "slot-a");
+        assert_active_account(&app, "slot-a", "Saved account 1");
 
         app.rename_entry.set_text("Trabajo");
         app.rename_button.clicked();
@@ -3432,20 +3432,20 @@ fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_st
             backend.label_calls()[0].0,
             vec![
                 ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
-                ("slot".to_string(), "A".to_string()),
+                ("slot".to_string(), "slot-a".to_string()),
             ]
         );
         assert_eq!(backend.store_calls().len(), 0);
         assert_eq!(
             backend
                 .entries()
-                .get(&(SECRET_SCHEMA_NAME.to_string(), "A".to_string()))
+                .get(&(SECRET_SCHEMA_NAME.to_string(), "slot-a".to_string()))
                 .map(String::as_str),
             Some(TOKENS[0].1)
         );
-        assert_eq!(app.account_slots(), vec!["A", "B"]);
-        assert_eq!(app.account_names(), vec!["Trabajo", "Slot B"]);
-        assert_active_account(&app, "A", "Trabajo");
+        assert_eq!(app.account_slots(), vec!["slot-a", "slot-b"]);
+        assert_eq!(app.account_names(), vec!["Trabajo", "Saved account 2"]);
+        assert_active_account(&app, "slot-a", "Trabajo");
         assert!(app
             .apply_button
             .label()
@@ -3463,7 +3463,7 @@ fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_st
             calls[0].1,
             vec![
                 ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
-                ("slot".to_string(), "A".to_string()),
+                ("slot".to_string(), "slot-a".to_string()),
             ]
         );
         assert_eq!(calls[0].2, "sk-fake-a-updated");
@@ -3471,30 +3471,30 @@ fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_st
         assert_eq!(
             backend
                 .entries()
-                .get(&(SECRET_SCHEMA_NAME.to_string(), "B".to_string()))
+                .get(&(SECRET_SCHEMA_NAME.to_string(), "slot-b".to_string()))
                 .map(String::as_str),
             Some(TOKENS[1].1)
         );
         assert_eq!(
             backend
                 .entries()
-                .get(&(SECRET_SCHEMA_NAME.to_string(), "A".to_string()))
+                .get(&(SECRET_SCHEMA_NAME.to_string(), "slot-a".to_string()))
                 .map(String::as_str),
             Some("sk-fake-a-updated")
         );
         assert_eq!(
             backend
                 .entries()
-                .get(&("org.example.other".to_string(), "A".to_string()))
+                .get(&("org.example.other".to_string(), "slot-a".to_string()))
                 .map(String::as_str),
             Some("sk-foreign-private")
         );
         let labels_before = backend.label_calls().len();
-        app.rename_entry.set_text("slot b");
+        app.rename_entry.set_text("saved account 2");
         app.rename_button.clicked();
         drain_events();
         assert_eq!(backend.label_calls().len(), labels_before);
-        assert_eq!(app.account_names(), vec!["Trabajo", "Slot B"]);
+        assert_eq!(app.account_names(), vec!["Trabajo", "Saved account 2"]);
         assert!(dispatch.calls().is_empty());
         assert!(!window_text(&app).contains("sk-fake-a-updated"));
     });
@@ -3595,7 +3595,7 @@ fn many_named_accounts_and_long_names_scroll_with_fixed_footer() {
 fn confirmation_rejects_account_rename_token_update_and_keyring_failure_without_dispatch() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]);
+        let store = FakeStore::with_accounts(&[("u-1", "Alpha", TOKENS[0].1)]);
         let report = make_report(
             FleetResult::Updated,
             vec![updated_device(DeviceId::Hexatron)],
@@ -3604,6 +3604,7 @@ fn confirmation_rejects_account_rename_token_update_and_keyring_failure_without_
         let app = make_app(store.clone(), dispatch.clone());
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        select_account(&app, "u-1");
         app.device_checks[&DeviceId::Hexatron].set_active(true);
         drain_events();
 
@@ -3668,7 +3669,7 @@ fn confirmation_rejects_account_rename_token_update_and_keyring_failure_without_
         assert_eq!(dispatch.call_count(), 1);
         assert_eq!(dispatch.calls()[0].token, "sk-fake-updated-during-confirm");
         assert_eq!(
-            store.account_entry("A").map(|entry| entry.1),
+            store.account_entry("u-1").map(|entry| entry.1),
             Some("sk-fake-updated-during-confirm".to_string())
         );
         assert!(!window_text(&app).contains("sk-fake-updated-during-confirm"));
@@ -3690,21 +3691,23 @@ fn external_account_swap_blocks_stale_update_and_confirmation() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let backend = FakeBackend::new();
-        backend.insert_entry(SECRET_SCHEMA_NAME, "A", "Work", TOKENS[0].1);
-        backend.insert_entry(SECRET_SCHEMA_NAME, "B", "Backup", TOKENS[1].1);
+        backend.insert_entry(SECRET_SCHEMA_NAME, "slot-a", "Work", TOKENS[0].1);
+        backend.insert_entry(SECRET_SCHEMA_NAME, "slot-b", "Backup", TOKENS[1].1);
         let store = SecretServiceStore::with_backend(backend.clone());
         let dispatch = Arc::new(FakeDispatch::default());
         let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
+        assert_eq!(app.selected_account_slot(), "");
+        select_account(&app, "slot-a");
         app.device_checks[&DeviceId::Hexatron].set_active(true);
         drain_events();
         app.apply_button.clicked();
         let dialog = app.confirm_dialog().expect("confirmation for Work");
         let mut external = SecretServiceStore::with_backend(backend.clone());
-        external.rename_account("A", "Personal").unwrap();
-        external.rename_account("B", "Work").unwrap();
-        let stale = external.update_account_token("B", "Work", Some(TOKENS[0].1), "sk-x");
+        external.rename_account("slot-a", "Personal").unwrap();
+        external.rename_account("slot-b", "Work").unwrap();
+        let stale = external.update_account_token("slot-b", "Work", Some(TOKENS[0].1), "sk-x");
         assert!(stale.is_err());
         dialog.response(gtk::ResponseType::Ok);
         pump_until(|| !app.running(), "stale confirmation outcome");
@@ -3714,8 +3717,8 @@ fn external_account_swap_blocks_stale_update_and_confirmation() {
         app.token_entry.set_text("sk-fake-overwrite");
         app.update_button.clicked();
         drain_events();
-        assert_eq!(backend.secret("A").as_deref(), Some(TOKENS[0].1));
-        assert_eq!(backend.secret("B").as_deref(), Some(TOKENS[1].1));
+        assert_eq!(backend.secret("slot-a").as_deref(), Some(TOKENS[0].1));
+        assert_eq!(backend.secret("slot-b").as_deref(), Some(TOKENS[1].1));
         assert_eq!(app.token_entry.text().as_str(), "");
         assert!(!app.feedback_label.text().contains("Token updated"));
         assert_eq!(app.selected_account_name().as_deref(), Some("Work"));
@@ -3724,25 +3727,757 @@ fn external_account_swap_blocks_stale_update_and_confirmation() {
 }
 
 #[test]
-fn legacy_label_aliases_and_ambiguous_names_are_rejected() {
+fn legacy_auto_labels_fall_back_and_duplicate_or_legacy_names_are_rejected() {
     let backend = FakeBackend::new();
-    backend.insert_entry(SECRET_SCHEMA_NAME, "A", "", TOKENS[0].1);
-    backend.insert_entry(SECRET_SCHEMA_NAME, "B", "", TOKENS[1].1);
+    backend.insert_entry(SECRET_SCHEMA_NAME, "slot-a", "Work", TOKENS[0].1);
+    backend.insert_entry(SECRET_SCHEMA_NAME, "slot-b", "", TOKENS[1].1);
     let mut store = SecretServiceStore::with_backend(backend.clone());
-    store.rename_account("A", "Work").unwrap();
-    store.rename_account("B", "Slot A").unwrap();
+    store.rename_account("slot-a", "Personal").unwrap();
     let legacy = "OpenCode Go token slot A";
-    assert!(store.rename_account("A", legacy).is_err());
-    let label = backend.label_of(SECRET_SCHEMA_NAME, "A");
-    assert_eq!(label.as_deref(), Some("Work"));
-    assert_eq!(backend.secret("A").as_deref(), Some(TOKENS[0].1));
-    assert_eq!(backend.secret("B").as_deref(), Some(TOKENS[1].1));
-    backend.insert_entry(SECRET_SCHEMA_NAME, "A", legacy, TOKENS[0].1);
-    backend.insert_entry(SECRET_SCHEMA_NAME, "B", "Slot A", TOKENS[1].1);
-    assert_eq!(store.load_accounts().err(), Some(KeyringError::Failed));
+    assert!(store.rename_account("slot-a", legacy).is_err());
+    assert!(store.rename_account("slot-b", "personal").is_err());
+    assert!(store.create_account("PERSONAL", "sk-fake-reject").is_err());
+    let label = backend.label_of(SECRET_SCHEMA_NAME, "slot-a");
+    assert_eq!(label.as_deref(), Some("Personal"));
+    assert_eq!(backend.secret("slot-a").as_deref(), Some(TOKENS[0].1));
+    assert_eq!(backend.secret("slot-b").as_deref(), Some(TOKENS[1].1));
+
+    let duplicate_backend = FakeBackend::new();
+    duplicate_backend.insert_entry(SECRET_SCHEMA_NAME, "slot-a", legacy, TOKENS[0].1);
+    duplicate_backend.insert_entry(SECRET_SCHEMA_NAME, "slot-b", "Saved account 1", TOKENS[1].1);
+    let mut duplicate_store = SecretServiceStore::with_backend(duplicate_backend.clone());
+    let accounts = duplicate_store.load_accounts().unwrap();
+    let pairs: Vec<(&str, &str)> = accounts
+        .iter()
+        .map(|account| (account.slot.as_str(), account.name.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [("slot-a", "Saved account 2"), ("slot-b", "Saved account 1"),]
+    );
+    assert_eq!(duplicate_backend.label_calls().len(), 0);
+    assert_eq!(duplicate_backend.store_calls().len(), 0);
+    assert_eq!(duplicate_backend.list_calls().len(), 1);
     let mut empty = SecretServiceStore::with_backend(FakeBackend::new());
+    let fallback_named = empty
+        .create_account("Saved account 1", "sk-fake-fallback-name")
+        .unwrap();
+    assert!(!fallback_named.contains("Saved account 1"));
+    assert!(empty
+        .rename_account(&fallback_named, "Slot B renamed")
+        .is_ok());
+    let fallback_accounts = empty.load_accounts().unwrap();
+    assert_eq!(fallback_accounts.len(), 1);
+    assert_eq!(fallback_accounts[0].name, "Slot B renamed");
+    let mut empty = SecretServiceStore::with_backend(FakeBackend::new());
+    assert!(empty.load_accounts().unwrap().is_empty());
+}
+
+#[derive(Clone)]
+struct OrderedItem {
+    label: String,
+    attributes: Vec<(String, String)>,
+    secret: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct OrderedBackend {
+    items: Arc<Mutex<Vec<OrderedItem>>>,
+    store_calls: Arc<Mutex<usize>>,
+    label_calls: Arc<Mutex<usize>>,
+    list_calls: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+}
+
+impl OrderedBackend {
+    fn new(items: Vec<OrderedItem>) -> Self {
+        Self {
+            items: Arc::new(Mutex::new(items)),
+            store_calls: Arc::new(Mutex::new(0)),
+            label_calls: Arc::new(Mutex::new(0)),
+            list_calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn account(slot: &str, label: &str, token: &str) -> OrderedItem {
+        OrderedItem {
+            label: label.to_string(),
+            attributes: vec![
+                ("xdg:schema".to_string(), SECRET_SCHEMA_NAME.to_string()),
+                ("slot".to_string(), slot.to_string()),
+            ],
+            secret: token.as_bytes().to_vec(),
+        }
+    }
+
+    fn store_calls(&self) -> usize {
+        *self.store_calls.lock().unwrap()
+    }
+
+    fn label_calls(&self) -> usize {
+        *self.label_calls.lock().unwrap()
+    }
+
+    fn list_calls(&self) -> Vec<Vec<(String, String)>> {
+        self.list_calls.lock().unwrap().clone()
+    }
+}
+
+impl KeyringBackend for OrderedBackend {
+    fn store_secret(
+        &mut self,
+        _label: &str,
+        _attributes: &[(&'static str, &str)],
+        _secret: &[u8],
+        _replace: bool,
+    ) -> Result<(), KeyringError> {
+        *self.store_calls.lock().unwrap() += 1;
+        Err(KeyringError::Failed)
+    }
+
+    fn list_items(
+        &mut self,
+        attributes: &[(&'static str, &str)],
+    ) -> Result<Vec<KeyringItem>, KeyringError> {
+        self.list_calls.lock().unwrap().push(
+            attributes
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+        );
+        Ok(self
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|item| KeyringItem {
+                label: item.label.clone(),
+                attributes: item.attributes.clone(),
+                secret: Zeroizing::new(item.secret.clone()),
+            })
+            .collect())
+    }
+
+    fn set_label(
+        &mut self,
+        _attributes: &[(&'static str, &str)],
+        _label: &str,
+    ) -> Result<(), KeyringError> {
+        *self.label_calls.lock().unwrap() += 1;
+        Err(KeyringError::Failed)
+    }
+}
+
+fn load_account_pairs(store: &mut SecretServiceStore<OrderedBackend>) -> Vec<(String, String)> {
+    store
+        .load_accounts()
+        .expect("load accounts")
+        .into_iter()
+        .map(|account| (account.slot, account.name))
+        .collect()
+}
+
+#[test]
+fn store_empty_discovery_returns_no_entries_and_never_writes() {
+    let (_tmp, _guard) = isolate_env();
+    let backend = OrderedBackend::new(Vec::new());
+    let mut store = SecretServiceStore::with_backend(backend.clone());
+    assert!(store.load_accounts().expect("empty discovery").is_empty());
+    assert_eq!(
+        backend.list_calls(),
+        vec![vec![(
+            "xdg:schema".to_string(),
+            SECRET_SCHEMA_NAME.to_string()
+        )]]
+    );
+    assert_eq!(backend.store_calls(), 0);
+    assert_eq!(backend.label_calls(), 0);
+}
+
+#[test]
+fn store_legacy_blank_and_invalid_labels_get_neutral_distinct_fallback_names_without_rewrites() {
+    let (_tmp, _guard) = isolate_env();
+    let backend = OrderedBackend::new(vec![
+        OrderedBackend::account(
+            "slot-old-a",
+            "OpenCode Go token slot slot-old-a",
+            "sk-fake-old-a",
+        ),
+        OrderedBackend::account("slot-old-b", "", "sk-fake-old-b"),
+        OrderedBackend::account("slot-old-c", "Bad\nName", "sk-fake-old-c"),
+        OrderedBackend::account("slot-old-d", "OpenCode Go token slot A", "sk-fake-old-d"),
+        OrderedBackend::account("slot-old-e", "Work", "sk-fake-old-e"),
+    ]);
+    let mut store = SecretServiceStore::with_backend(backend.clone());
+    let pairs = load_account_pairs(&mut store);
+    let names: Vec<&str> = pairs.iter().map(|(_, name)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Saved account 1",
+            "Saved account 2",
+            "Saved account 3",
+            "Saved account 4",
+            "Work",
+        ]
+    );
+    for (slot, name) in &pairs {
+        assert!(!name.contains("Slot A"));
+        assert!(!name.contains("Slot B"));
+        assert!(!name.contains("OpenCode Go token slot"));
+        assert!(!name.contains(slot.as_str()));
+        assert!(!name.contains("sk-fake"));
+    }
+    assert_eq!(backend.store_calls(), 0);
+    assert_eq!(backend.label_calls(), 0);
+    let items = backend.items.lock().unwrap();
+    assert_eq!(items[0].label, "OpenCode Go token slot slot-old-a");
+    assert_eq!(items[1].label, "");
+    assert_eq!(items[2].label, "Bad\nName");
+    assert_eq!(items[4].label, "Work");
+}
+
+#[test]
+fn store_fallback_names_are_enumeration_order_independent_and_collision_safe() {
+    let (_tmp, _guard) = isolate_env();
+    let forward = OrderedBackend::new(vec![
+        OrderedBackend::account("slot-a", "", "sk-fake-a"),
+        OrderedBackend::account("slot-m", "Named", "sk-fake-m"),
+        OrderedBackend::account("slot-z", "OpenCode Go token slot slot-z", "sk-fake-z"),
+    ]);
+    let reverse = OrderedBackend::new(vec![
+        OrderedBackend::account("slot-z", "OpenCode Go token slot slot-z", "sk-fake-z"),
+        OrderedBackend::account("slot-m", "Named", "sk-fake-m"),
+        OrderedBackend::account("slot-a", "", "sk-fake-a"),
+    ]);
+    let mut store_forward = SecretServiceStore::with_backend(forward.clone());
+    let mut store_reverse = SecretServiceStore::with_backend(reverse.clone());
+    let expected = vec![
+        ("slot-a".to_string(), "Saved account 1".to_string()),
+        ("slot-m".to_string(), "Named".to_string()),
+        ("slot-z".to_string(), "Saved account 2".to_string()),
+    ];
+    assert_eq!(load_account_pairs(&mut store_forward), expected);
+    assert_eq!(load_account_pairs(&mut store_reverse), expected);
+    assert_eq!(forward.store_calls() + reverse.store_calls(), 0);
+    assert_eq!(forward.label_calls() + reverse.label_calls(), 0);
+
+    let collision = OrderedBackend::new(vec![
+        OrderedBackend::account("slot-0", "Saved account 1", "sk-fake-0"),
+        OrderedBackend::account("slot-1", "saved account 2", "sk-fake-1"),
+        OrderedBackend::account("slot-a", "", "sk-fake-a"),
+        OrderedBackend::account("slot-b", "Bad\nName", "sk-fake-b"),
+    ]);
+    let mut collision_store = SecretServiceStore::with_backend(collision.clone());
+    let pairs = load_account_pairs(&mut collision_store);
+    assert_eq!(
+        pairs,
+        vec![
+            ("slot-0".to_string(), "Saved account 1".to_string()),
+            ("slot-1".to_string(), "saved account 2".to_string()),
+            ("slot-a".to_string(), "Saved account 3".to_string()),
+            ("slot-b".to_string(), "Saved account 4".to_string()),
+        ]
+    );
+    assert_eq!(collision.store_calls(), 0);
+    assert_eq!(collision.label_calls(), 0);
+}
+
+#[test]
+fn store_uses_one_plain_order_and_allows_any_unique_explicit_names_without_reservations() {
+    let (_tmp, _guard) = isolate_env();
+    let backend = FakeBackend::new();
+    backend.insert_entry(SECRET_SCHEMA_NAME, "B", "Bravo", "sk-fake-b");
+    backend.insert_entry(SECRET_SCHEMA_NAME, "A", "Alpha", "sk-fake-a");
+    backend.insert_entry(SECRET_SCHEMA_NAME, "0-first", "Zero", "sk-fake-zero");
+    backend.insert_entry(SECRET_SCHEMA_NAME, "u-slot-a", "Slot A", "sk-fake-slot-a");
+    let mut store = SecretServiceStore::with_backend(backend.clone());
+    let pairs: Vec<(String, String)> = store
+        .load_accounts()
+        .unwrap()
+        .into_iter()
+        .map(|account| (account.slot, account.name))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("0-first".to_string(), "Zero".to_string()),
+            ("A".to_string(), "Alpha".to_string()),
+            ("B".to_string(), "Bravo".to_string()),
+            ("u-slot-a".to_string(), "Slot A".to_string()),
+        ]
+    );
+
+    let mut empty = SecretServiceStore::with_backend(FakeBackend::new());
+    let slot_a = empty.create_account("Slot A", "sk-fake-new-a").unwrap();
+    let slot_b = empty.create_account("Slot B", "sk-fake-new-b").unwrap();
+    assert_ne!(slot_a, slot_b);
+    assert_eq!(empty.rename_account(&slot_a, "Slot B renamed").unwrap(), ());
     let accounts = empty.load_accounts().unwrap();
-    let names: Vec<_> = accounts.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, ["Slot A", "Slot B"]);
-    assert!(accounts.iter().all(|account| account.token.is_none()));
+    let names: std::collections::BTreeSet<String> =
+        accounts.into_iter().map(|account| account.name).collect();
+    assert_eq!(
+        names,
+        ["Slot B".to_string(), "Slot B renamed".to_string()]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        empty
+            .create_account("slot b", "sk-fake-reject")
+            .unwrap_err(),
+        KeyringError::Failed
+    );
+}
+
+#[test]
+fn store_rejects_duplicate_and_malformed_identities_without_writes() {
+    let (_tmp, _guard) = isolate_env();
+    let schema = SECRET_SCHEMA_NAME;
+
+    let duplicate_slot = OrderedBackend::new(vec![
+        OrderedBackend::account("dup", "One", "sk-fake-one"),
+        OrderedBackend::account("dup", "Two", "sk-fake-two"),
+    ]);
+    let mut store = SecretServiceStore::with_backend(duplicate_slot.clone());
+    assert_eq!(store.load_accounts().err(), Some(KeyringError::Failed));
+    assert_eq!(duplicate_slot.store_calls(), 0);
+    assert_eq!(duplicate_slot.label_calls(), 0);
+
+    let duplicate_names = OrderedBackend::new(vec![
+        OrderedBackend::account("slot-1", "Same", "sk-fake-one"),
+        OrderedBackend::account("slot-2", " same ", "sk-fake-two"),
+    ]);
+    let mut store = SecretServiceStore::with_backend(duplicate_names.clone());
+    assert_eq!(store.load_accounts().err(), Some(KeyringError::Failed));
+    assert_eq!(duplicate_names.store_calls(), 0);
+    assert_eq!(duplicate_names.label_calls(), 0);
+
+    let malformed_items = vec![
+        OrderedItem {
+            label: "Missing slot".to_string(),
+            attributes: vec![("xdg:schema".to_string(), schema.to_string())],
+            secret: b"sk-fake".to_vec(),
+        },
+        OrderedItem {
+            label: "Duplicate slot attribute".to_string(),
+            attributes: vec![
+                ("xdg:schema".to_string(), schema.to_string()),
+                ("slot".to_string(), "slot-x".to_string()),
+                ("slot".to_string(), "slot-y".to_string()),
+            ],
+            secret: b"sk-fake".to_vec(),
+        },
+        OrderedItem {
+            label: "Blank slot".to_string(),
+            attributes: vec![
+                ("xdg:schema".to_string(), schema.to_string()),
+                ("slot".to_string(), "   ".to_string()),
+            ],
+            secret: b"sk-fake".to_vec(),
+        },
+        OrderedItem {
+            label: "Wrong schema".to_string(),
+            attributes: vec![
+                ("xdg:schema".to_string(), "org.example.other".to_string()),
+                ("slot".to_string(), "slot-x".to_string()),
+            ],
+            secret: b"sk-fake".to_vec(),
+        },
+        OrderedItem {
+            label: "Bad utf8".to_string(),
+            attributes: vec![
+                ("xdg:schema".to_string(), schema.to_string()),
+                ("slot".to_string(), "slot-x".to_string()),
+            ],
+            secret: vec![0xff, 0xfe, 0x00],
+        },
+    ];
+    for item in malformed_items {
+        let label = item.label.clone();
+        let backend = OrderedBackend::new(vec![item]);
+        let mut store = SecretServiceStore::with_backend(backend.clone());
+        assert_eq!(
+            store.load_accounts().err(),
+            Some(KeyringError::Failed),
+            "malformed item {label}"
+        );
+        assert_eq!(backend.store_calls(), 0, "write for {label}");
+        assert_eq!(backend.label_calls(), 0, "label write for {label}");
+    }
+}
+
+#[test]
+fn desktop_loaded_accounts_have_no_selection_and_prompt_to_choose_until_user_selects() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        store.insert_account("u-1", "Alpha", "sk-fake-alpha");
+        store.insert_account("u-2", "Bravo", "sk-fake-bravo");
+        store.insert_account("u-3", "Charlie", "sk-fake-charlie");
+        let app = make_app(store, Arc::new(FakeDispatch::default()));
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        assert_eq!(app.account_slots(), vec!["u-1", "u-2", "u-3"]);
+        assert_eq!(app.account_names(), vec!["Alpha", "Bravo", "Charlie"]);
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert!(account_rows(&app)
+            .iter()
+            .all(|row| !row_labels(row).iter().any(|label| label == "Active")));
+        assert!(window_text(&app).contains("Active for Apply: none"));
+        assert!(app
+            .apply_hint
+            .text()
+            .to_lowercase()
+            .contains("choose an account"));
+        assert!(app.add_button.is_sensitive());
+        assert!(!app.apply_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        assert_eq!(app.apply_button.label().as_deref(), Some("Apply…"));
+
+        let list = account_list_widget(&app);
+        list.grab_focus();
+        drain_events();
+        assert!(list.selected_row().is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        drain_events();
+        assert!(list.selected_row().is_none());
+    });
+}
+
+#[test]
+fn desktop_add_never_auto_selects_first_or_new_and_preserves_explicit_choice() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        account_list_widget(&app).grab_focus();
+        drain_events();
+        assert!(account_list_widget(&app).selected_row().is_none());
+
+        app.new_name_entry.set_text("First");
+        app.token_entry.set_text("sk-fake-first");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(app.account_names(), vec!["First"]);
+        let first_slot = app.account_slots()[0].clone();
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert!(account_rows(&app)
+            .iter()
+            .all(|row| !row_labels(row).iter().any(|label| label == "Active")));
+        assert!(!app.apply_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        assert!(app.add_button.is_sensitive());
+        assert!(app
+            .apply_hint
+            .text()
+            .to_lowercase()
+            .contains("choose an account"));
+        assert!(dispatch.calls().is_empty());
+
+        app.new_name_entry.set_text("Second");
+        app.token_entry.set_text("sk-fake-second");
+        app.add_button.clicked();
+        drain_events();
+        assert_eq!(app.account_names().len(), 2);
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_list_widget(&app).selected_row().is_none());
+
+        select_account(&app, &first_slot);
+        assert_active_account(&app, &first_slot, "First");
+        app.new_name_entry.set_text("Third");
+        app.token_entry.set_text("sk-fake-third");
+        app.add_button.clicked();
+        drain_events();
+        let third_slot = app
+            .account_slots()
+            .into_iter()
+            .find(|slot| app.account_name_for(slot).as_deref() == Some("Third"))
+            .expect("third slot");
+        assert_ne!(third_slot, first_slot);
+        assert_active_account(&app, &first_slot, "First");
+        assert!(!app.feedback_label.text().contains("sk-fake"));
+        assert!(dispatch.calls().is_empty());
+    });
+}
+
+#[test]
+fn desktop_single_account_starts_unselected_and_new_window_forgets_choice() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        store.insert_account("solo", "Solo", "sk-fake-solo");
+        let app = make_app(store.clone(), Arc::new(FakeDispatch::default()));
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        assert_eq!(app.account_slots(), vec!["solo"]);
+        assert_eq!(app.account_names(), vec!["Solo"]);
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(!app.apply_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        assert!(app.add_button.is_sensitive());
+        assert!(window_text(&app).contains("Active for Apply: none"));
+
+        select_account(&app, "solo");
+        assert_active_account(&app, "solo", "Solo");
+        app.rename_entry.set_text("Renamed Solo");
+        app.rename_button.clicked();
+        drain_events();
+        assert_active_account(&app, "solo", "Renamed Solo");
+        assert!(app.rename_button.is_sensitive());
+        drop(_window_guard);
+
+        let restarted = make_app(store, Arc::new(FakeDispatch::default()));
+        let _restarted_guard = WindowGuard(restarted.window.clone());
+        show_app(&restarted);
+        assert_eq!(restarted.account_names(), vec!["Renamed Solo"]);
+        assert!(account_list_widget(&restarted).selected_row().is_none());
+        assert_eq!(restarted.selected_account_slot(), "");
+        assert_eq!(restarted.selected_account_name(), None);
+        assert!(!restarted.apply_button.is_sensitive());
+    });
+}
+
+#[test]
+fn desktop_reload_clears_missing_selected_record_without_autoselecting_another() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        store.insert_account("u-1", "Alpha", "sk-fake-alpha");
+        store.insert_account("u-2", "Bravo", "sk-fake-bravo");
+        let app = make_app(store.clone(), Arc::new(FakeDispatch::default()));
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "u-2");
+        assert_active_account(&app, "u-2", "Bravo");
+
+        store.set_load_failure(Some(KeyringError::Locked));
+        app.retry_button.clicked();
+        drain_events();
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(account_rows(&app).is_empty());
+        store.remove_account("u-2");
+        store.set_load_failure(None);
+        app.retry_button.clicked();
+        drain_events();
+        assert_eq!(app.account_slots(), vec!["u-1"]);
+        assert_eq!(app.account_names(), vec!["Alpha"]);
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert!(account_rows(&app)
+            .iter()
+            .all(|row| !row_labels(row).iter().any(|label| label == "Active")));
+        assert!(!app.apply_button.is_sensitive());
+        assert!(app
+            .apply_hint
+            .text()
+            .to_lowercase()
+            .contains("choose an account"));
+
+        select_account(&app, "u-1");
+        assert_active_account(&app, "u-1", "Alpha");
+        store.set_load_failure(Some(KeyringError::Unavailable));
+        app.retry_button.clicked();
+        drain_events();
+        assert_eq!(app.selected_account_slot(), "");
+        store.set_load_failure(None);
+        app.retry_button.clicked();
+        drain_events();
+        assert_active_account(&app, "u-1", "Alpha");
+    });
+}
+
+#[test]
+fn desktop_invalid_stored_record_can_be_selected_and_repaired_without_auto_selection() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        store.insert_account("u-bad", "Broken", "not a valid token private");
+        store.insert_account("u-good", "Good", "sk-fake-good");
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        assert_eq!(app.account_slots(), vec!["u-bad", "u-good"]);
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(
+            app.account_state_label("u-bad").unwrap().text().as_str(),
+            "Invalid stored value"
+        );
+        assert!(app.feedback_label.text().to_lowercase().contains("invalid"));
+        assert!(!window_text(&app).contains("not a valid token private"));
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        assert!(!app.apply_button.is_sensitive());
+        assert!(app.add_button.is_sensitive());
+
+        select_account(&app, "u-bad");
+        assert_active_account(&app, "u-bad", "Broken");
+        assert!(app.update_button.is_sensitive());
+        assert!(app.rename_button.is_sensitive());
+        assert!(!app.apply_button.is_sensitive());
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        assert!(!app.apply_button.is_sensitive());
+        assert!(app
+            .apply_hint
+            .text()
+            .contains("Replace the invalid stored value"));
+        app.apply_button.clicked();
+        drain_events();
+        assert!(app.confirm_dialog().is_none());
+        assert!(dispatch.calls().is_empty());
+
+        app.token_entry.set_text("sk-fake-repaired");
+        app.update_button.clicked();
+        drain_events();
+        assert_eq!(
+            app.account_state_label("u-bad").unwrap().text().as_str(),
+            "Saved in keyring"
+        );
+        assert_eq!(app.selected_account_slot(), "u-bad");
+        assert_eq!(app.selected_account_name(), Some("Broken".to_string()));
+        assert!(app.apply_button.is_sensitive());
+        assert!(!window_text(&app).contains("not a valid token private"));
+        assert!(!window_text(&app).contains("sk-fake-repaired"));
+        assert!(dispatch.calls().is_empty());
+    });
+}
+
+fn click_account_row(app: &SwitcherApp, slot: &str) {
+    use gtk::glib::translate::ToGlibPtr;
+    let row = account_row_for(app, slot).unwrap_or_else(|| panic!("missing row for {slot}"));
+    let list = account_list_widget(app);
+    pump_until(
+        || {
+            app.window.is_realized()
+                && list.is_realized()
+                && row.is_realized()
+                && row.allocation().height() > 0
+                && list.allocation().height() > 0
+        },
+        "account row realized for click",
+    );
+    let (x, y) = row
+        .translate_coordinates(
+            &list,
+            row.allocation().width() / 2,
+            row.allocation().height() / 2,
+        )
+        .expect("row coordinates in list");
+    let window = list
+        .window()
+        .or_else(|| app.window.window())
+        .expect("gdk window");
+    let device = gtk::gdk::Display::default()
+        .and_then(|display| display.default_seat())
+        .and_then(|seat| seat.pointer());
+    for event_type in [
+        gtk::gdk::EventType::ButtonPress,
+        gtk::gdk::EventType::ButtonRelease,
+    ] {
+        let mut event = gtk::gdk::Event::new(event_type);
+        event.set_device(device.as_ref());
+        if let Some(button) = event.downcast_mut::<gtk::gdk::EventButton>() {
+            let raw = button.as_mut();
+            raw.window = window.to_glib_full();
+            raw.send_event = 1;
+            raw.time = 0;
+            raw.x = x as f64;
+            raw.y = y as f64;
+            raw.x_root = x as f64;
+            raw.y_root = y as f64;
+            raw.button = 1;
+            raw.state = 0;
+        }
+        let _ = list.event(&event);
+        drain_events();
+    }
+}
+
+#[test]
+fn desktop_keyboard_and_mouse_select_non_first_and_confirm_exact_selected_token() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        store.insert_account("u-1", "Alpha", "sk-fake-alpha");
+        store.insert_account("u-2", "Bravo", "sk-fake-bravo");
+        store.insert_account("u-3", "Charlie", "sk-fake-charlie");
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Updated,
+            vec![updated_device(DeviceId::Hexatron)],
+        )));
+        let app = make_app(store, dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        assert!(account_list_widget(&app).selected_row().is_none());
+        assert_eq!(app.selected_account_slot(), "");
+
+        account_list_widget(&app).grab_focus();
+        drain_events();
+        assert!(account_list_widget(&app).selected_row().is_none());
+        send_key(&app, gtk::gdk::keys::constants::End);
+        assert_active_account(&app, "u-3", "Charlie");
+        send_key(&app, gtk::gdk::keys::constants::Home);
+        assert_active_account(&app, "u-1", "Alpha");
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        assert_active_account(&app, "u-3", "Charlie");
+
+        click_account_row(&app, "u-2");
+        assert_active_account(&app, "u-2", "Bravo");
+        assert!(app
+            .apply_button
+            .label()
+            .unwrap_or_default()
+            .contains("Bravo"));
+        assert!(app.update_button.is_sensitive());
+        assert!(app.rename_button.is_sensitive());
+        for (row, name) in account_rows(&app).iter().zip(["Alpha", "Bravo", "Charlie"]) {
+            let labels = row_labels(row);
+            let active = labels
+                .iter()
+                .filter(|label| label.as_str() == "Active")
+                .count();
+            assert_eq!(active, usize::from(name == "Bravo"), "row {name}");
+        }
+
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        assert!(app.apply_hint.text().contains("Ready to apply \"Bravo\""));
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation dialog");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Bravo"));
+        assert!(!joined.contains("Alpha"));
+        assert!(!joined.contains("Charlie"));
+        assert!(joined.contains(DESCRIPTION));
+        assert!(!joined.contains("sk-fake"));
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "selected account dispatch");
+        let calls = dispatch.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].token, "sk-fake-bravo");
+        assert_eq!(calls[0].selection, vec!["hexatron"]);
+        assert!(app.result_summary.text().contains("Bravo"));
+        assert!(!app.result_summary.text().contains("Alpha"));
+        assert!(!window_text(&app).contains("sk-fake"));
+    });
 }
