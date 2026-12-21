@@ -1,0 +1,827 @@
+"""Behavior tests for the per-device OpenCode Go receiver.
+
+Every test uses disposable synthetic homes and fabricated tokens. No test reads
+or writes a real home directory.
+"""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parent.parent
+RECEIVER = ROOT / "receiver.py"
+SCHEMA = "opencode-go-switcher.receiver.v1"
+CLIENTS = ("pi", "gentle_shell", "hermes")
+
+
+def _tree_state(root):
+    """Capture paths, symlink targets, modes, and file bytes under root."""
+    state = {}
+    root = Path(root)
+    if not root.exists():
+        return state
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            rel = str(path.relative_to(root))
+            info = os.lstat(path)
+            mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISLNK(info.st_mode):
+                state[rel] = ("link", os.readlink(path))
+            elif stat.S_ISDIR(info.st_mode):
+                state[rel] = ("dir", mode)
+            elif stat.S_ISREG(info.st_mode):
+                state[rel] = ("file", mode, path.read_bytes())
+            else:
+                state[rel] = ("other", mode)
+    return state
+
+
+class ReceiverTest(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory(prefix="ogs-test-")
+        base = Path(self._temp.name)
+        self.home = base / "home"
+        self.home.mkdir()
+        self.scratch = base / "tmp"
+        self.scratch.mkdir()
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    # -- helpers ---------------------------------------------------------
+
+    def _env(self, home=None, extra=None):
+        target = str(home if home is not None else self.home)
+        env = {
+            "HOME": target,
+            "USERPROFILE": target,
+            "HOMEDRIVE": "",
+            "HOMEPATH": "",
+            "TMPDIR": str(self.scratch),
+            "TMP": str(self.scratch),
+            "TEMP": str(self.scratch),
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONIOENCODING": "utf-8",
+            "LC_ALL": "C",
+            "TZ": "UTC",
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def run_cli(self, stdin_bytes, args=(), env_extra=None, home=None):
+        self.assertTrue(RECEIVER.is_file(), "receiver.py is not implemented yet")
+        return subprocess.run(
+            [sys.executable, "-B", "-E", "-s", str(RECEIVER), *args],
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(ROOT),
+            env=self._env(home=home, extra=env_extra),
+            timeout=20,
+            check=False,
+        )
+
+    def parse_report(self, proc, expected_exit=None):
+        self.assertEqual(proc.stderr, b"", "stderr must stay empty")
+        self.assertEqual(proc.stdout.count(b"\n"), 1, "stdout must be one JSON line")
+        report = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(
+            set(report), {"schema", "ok", "result", "exit_code", "clients"}
+        )
+        self.assertEqual(report["schema"], SCHEMA)
+        self.assertEqual(list(report["clients"].keys()), list(CLIENTS))
+        for client in report["clients"].values():
+            self.assertEqual(set(client), {"status", "reason"})
+            self.assertIn(client["status"], ("updated", "skipped", "failed"))
+            self.assertIn(
+                client["reason"],
+                (
+                    "updated",
+                    "shared_with_pi",
+                    "profile_missing",
+                    "linked_to_missing_pi",
+                    "corrupt_json",
+                    "corrupt_env",
+                    "ambiguous_credential",
+                    "ambiguous_env_key",
+                    "symlink_refused",
+                    "unsupported_custom_home",
+                    "config_invalid",
+                    "shared_profile_failed",
+                    "not_attempted",
+                    "read_failed",
+                    "write_failed",
+                    "not_a_directory",
+                    "not_regular_file",
+                    "file_too_large",
+                    "internal_error",
+                ),
+            )
+        self.assertEqual(report["ok"], report["result"] == "updated")
+        self.assertEqual(report["exit_code"], proc.returncode)
+        if expected_exit is not None:
+            self.assertEqual(proc.returncode, expected_exit)
+        return report
+
+    def load_receiver(self):
+        self.assertTrue(RECEIVER.is_file(), "receiver.py is not implemented yet")
+        spec = importlib.util.spec_from_file_location("receiver_under_test", RECEIVER)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def pi_dir(self, home=None):
+        return (home or self.home) / ".pi" / "agent"
+
+    def pi_auth(self, home=None):
+        return self.pi_dir(home) / "auth.json"
+
+    def gentle_dir(self, home=None):
+        return (home or self.home) / ".gentle-shell" / "agent"
+
+    def gentle_auth(self, home=None):
+        return self.gentle_dir(home) / "auth.json"
+
+    def gentle_config(self, home=None):
+        return (home or self.home) / ".gentle-shell" / "config.json"
+
+    def hermes_dir(self, home=None):
+        return (home or self.home) / ".hermes"
+
+    def hermes_env(self, home=None):
+        return self.hermes_dir(home) / ".env"
+
+    def make_pi(self, data=None, raw=None, mode=None, home=None):
+        auth = self.pi_auth(home)
+        auth.parent.mkdir(parents=True, exist_ok=True)
+        if raw is not None:
+            auth.write_bytes(raw)
+        elif data is not None:
+            auth.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if mode is not None and os.name == "posix":
+            os.chmod(auth, mode)
+        return auth
+
+    def make_gentle(self, data=None, raw=None, mode=None, home=None):
+        auth = self.gentle_auth(home)
+        auth.parent.mkdir(parents=True, exist_ok=True)
+        if raw is not None:
+            auth.write_bytes(raw)
+        elif data is not None:
+            auth.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if mode is not None and os.name == "posix":
+            os.chmod(auth, mode)
+        return auth
+
+    def make_hermes(self, text=None, raw=None, mode=None, home=None):
+        env_path = self.hermes_env(home)
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        if raw is not None:
+            env_path.write_bytes(raw)
+        elif text is not None:
+            env_path.write_bytes(text.encode("utf-8"))
+        if mode is not None and os.name == "posix":
+            os.chmod(env_path, mode)
+        return env_path
+
+    def read_json(self, path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    # -- core update behavior -------------------------------------------
+
+    def test_toggle_a_to_b_updates_all_three_clients_without_leaks(self):
+        old_a = "sk-fabricated-old-A"
+        new_b = "sk-fabricated-new-B"
+        pi = self.make_pi(
+            {
+                "anthropic": {"type": "api_key", "key": "sk-keep-anthropic"},
+                "opencode-go": {"type": "api_key", "key": old_a},
+            }
+        )
+        gentle = self.make_gentle(
+            {
+                "opencode-go": {"type": "api_key", "key": old_a},
+                "openai": {"type": "api_key", "key": "sk-keep-openai"},
+            }
+        )
+        hermes = self.make_hermes(
+            "# synthetic comment\n"
+            "OPENCODE_ZEN_API_KEY=zen-keep\n"
+            f"OPENCODE_GO_API_KEY={old_a}\n"
+            "OTHER_VAR=keep\n"
+        )
+
+        proc = self.run_cli((new_b + "\n").encode("ascii"))
+        report = self.parse_report(proc, expected_exit=0)
+
+        self.assertEqual(report["result"], "updated")
+        self.assertTrue(report["ok"])
+        for client in CLIENTS:
+            self.assertEqual(
+                report["clients"][client], {"status": "updated", "reason": "updated"}
+            )
+        self.assertNotIn(new_b.encode("ascii"), proc.stdout + proc.stderr)
+        self.assertNotIn(old_a.encode("ascii"), proc.stdout + proc.stderr)
+        self.assertNotIn(str(self.home).encode("utf-8"), proc.stdout + proc.stderr)
+
+        pi_data = self.read_json(pi)
+        self.assertEqual(
+            pi_data["opencode-go"], {"type": "api_key", "key": new_b}
+        )
+        self.assertEqual(
+            pi_data["anthropic"], {"type": "api_key", "key": "sk-keep-anthropic"}
+        )
+        gentle_data = self.read_json(gentle)
+        self.assertEqual(
+            gentle_data["opencode-go"], {"type": "api_key", "key": new_b}
+        )
+        self.assertEqual(
+            gentle_data["openai"], {"type": "api_key", "key": "sk-keep-openai"}
+        )
+        env_text = hermes.read_text(encoding="utf-8")
+        self.assertIn("OPENCODE_ZEN_API_KEY=zen-keep\n", env_text)
+        self.assertIn(f"OPENCODE_GO_API_KEY={new_b}\n", env_text)
+        self.assertIn("OTHER_VAR=keep\n", env_text)
+        self.assertIn("# synthetic comment\n", env_text)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(pi.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(gentle.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(hermes.stat().st_mode), 0o600)
+
+        # Toggle back B -> A; both stored credentials must change again.
+        proc = self.run_cli((old_a + "\r\n").encode("ascii"))
+        report = self.parse_report(proc, expected_exit=0)
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(
+            self.read_json(pi)["opencode-go"],
+            {"type": "api_key", "key": old_a},
+        )
+        self.assertEqual(
+            self.read_json(gentle)["opencode-go"],
+            {"type": "api_key", "key": old_a},
+        )
+        self.assertIn(
+            f"OPENCODE_GO_API_KEY={old_a}\n", hermes.read_text(encoding="utf-8")
+        )
+        self.assertNotIn(new_b, hermes.read_text(encoding="utf-8"))
+
+    def test_independent_profiles_create_missing_auth_files_with_private_modes(self):
+        pi_auth = self.make_pi()
+        gentle_auth = self.make_gentle()
+        hermes_env = self.make_hermes()
+
+        token = "sk-fabricated-created"
+        proc = self.run_cli((token + "\n").encode("ascii"))
+        report = self.parse_report(proc, expected_exit=0)
+
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(
+            self.read_json(pi_auth)["opencode-go"],
+            {"type": "api_key", "key": token},
+        )
+        self.assertEqual(
+            self.read_json(gentle_auth)["opencode-go"],
+            {"type": "api_key", "key": token},
+        )
+        self.assertEqual(
+            hermes_env.read_text(encoding="utf-8"),
+            f"OPENCODE_GO_API_KEY={token}\n",
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(pi_auth.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(gentle_auth.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(hermes_env.stat().st_mode), 0o600)
+
+    def test_update_restricts_loose_existing_permissions(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permission bits only")
+        pi = self.make_pi(
+            {"opencode-go": {"type": "api_key", "key": "sk-old"}}, mode=0o644
+        )
+        gentle = self.make_gentle(
+            {"opencode-go": {"type": "api_key", "key": "sk-old"}}, mode=0o644
+        )
+        hermes = self.make_hermes("OPENCODE_GO_API_KEY=sk-old\n", mode=0o644)
+
+        proc = self.run_cli(b"sk-new-token\n")
+        self.parse_report(proc, expected_exit=0)
+        self.assertEqual(stat.S_IMODE(pi.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(gentle.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(hermes.stat().st_mode), 0o600)
+
+    # -- missing and shared profiles ------------------------------------
+
+    def test_missing_profiles_are_skipped_without_creating_directories(self):
+        self.make_hermes("OPENCODE_ZEN_API_KEY=zen-keep\n")
+        pi_parent = self.home / ".pi"
+        pi_parent.mkdir()  # parent exists, but no agent profile
+
+        proc = self.run_cli(b"sk-fabricated-hermes-only\n")
+        report = self.parse_report(proc, expected_exit=0)
+
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        self.assertEqual(
+            report["clients"]["gentle_shell"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "updated", "reason": "updated"},
+        )
+        self.assertFalse(self.pi_dir().exists())
+        self.assertFalse((self.home / ".gentle-shell").exists())
+
+    def test_no_existing_profiles_returns_no_profiles_without_side_effects(self):
+        before = _tree_state(self.home)
+        proc = self.run_cli(b"sk-fabricated-nobody\n")
+        report = self.parse_report(proc, expected_exit=3)
+
+        self.assertEqual(report["result"], "no_profiles")
+        self.assertFalse(report["ok"])
+        for client in CLIENTS:
+            self.assertEqual(
+                report["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
+        self.assertEqual(_tree_state(self.home), before)
+
+    def test_gentle_shell_link_config_shares_pi_profile(self):
+        pi_auth = self.make_pi(
+            {"opencode-go": {"type": "api_key", "key": "sk-old"}}
+        )
+        config = self.gentle_config()
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('{"home": "link"}\n', encoding="utf-8")
+
+        proc = self.run_cli(b"sk-fabricated-shared\n")
+        report = self.parse_report(proc, expected_exit=0)
+
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "updated", "reason": "updated"},
+        )
+        self.assertEqual(
+            report["clients"]["gentle_shell"],
+            {"status": "updated", "reason": "shared_with_pi"},
+        )
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        self.assertEqual(
+            self.read_json(pi_auth)["opencode-go"],
+            {"type": "api_key", "key": "sk-fabricated-shared"},
+        )
+        self.assertFalse(self.gentle_dir().exists())
+        self.assertEqual(config.read_text(encoding="utf-8"), '{"home": "link"}\n')
+
+    def test_gentle_shell_link_config_without_pi_profile_does_not_create_it(self):
+        config = self.gentle_config()
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('{"home": "link"}\n', encoding="utf-8")
+        before = _tree_state(self.home)
+
+        proc = self.run_cli(b"sk-fabricated-shared-missing\n")
+        report = self.parse_report(proc, expected_exit=3)
+
+        self.assertEqual(report["result"], "no_profiles")
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        self.assertEqual(
+            report["clients"]["gentle_shell"],
+            {"status": "skipped", "reason": "linked_to_missing_pi"},
+        )
+        self.assertEqual(_tree_state(self.home), before)
+
+    def test_gentle_shell_symlink_to_pi_profile_is_shared_not_followed_for_write(self):
+        pi_auth = self.make_pi()
+        self.gentle_config().parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(self.pi_dir(), self.gentle_dir())
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+        self.assertTrue(os.path.islink(self.gentle_dir()))
+
+        proc = self.run_cli(b"sk-fabricated-symlink-share\n")
+        report = self.parse_report(proc, expected_exit=0)
+
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "updated", "reason": "updated"},
+        )
+        self.assertEqual(
+            report["clients"]["gentle_shell"],
+            {"status": "updated", "reason": "shared_with_pi"},
+        )
+        self.assertTrue(os.path.islink(self.gentle_dir()))
+        self.assertEqual(
+            self.read_json(pi_auth)["opencode-go"],
+            {"type": "api_key", "key": "sk-fabricated-symlink-share"},
+        )
+
+    def test_gentle_shell_custom_home_and_invalid_config_fail_without_writes(self):
+        with tempfile.TemporaryDirectory(prefix="ogs-sub-") as tmp:
+            home = Path(tmp)
+            self.make_gentle(
+                {"opencode-go": {"type": "api_key", "key": "sk-old"}}, home=home
+            )
+            config = self.gentle_config(home)
+            config.write_text('{"home": "~/elsewhere"}\n', encoding="utf-8")
+            gentle_before = _tree_state(self.gentle_dir(home))
+            proc = self.run_cli(
+                b"sk-fabricated-custom\n", home=home
+            )
+            report = self.parse_report(proc, expected_exit=1)
+            self.assertEqual(report["result"], "failed")
+            self.assertEqual(
+                report["clients"]["gentle_shell"],
+                {"status": "failed", "reason": "unsupported_custom_home"},
+            )
+            self.assertEqual(_tree_state(self.gentle_dir(home)), gentle_before)
+
+        with tempfile.TemporaryDirectory(prefix="ogs-sub-") as tmp:
+            home = Path(tmp)
+            self.make_gentle(
+                {"opencode-go": {"type": "api_key", "key": "sk-old"}}, home=home
+            )
+            config = self.gentle_config(home)
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("{broken", encoding="utf-8")
+            gentle_before = _tree_state(self.gentle_dir(home))
+            proc = self.run_cli(
+                b"sk-fabricated-configbad\n", home=home
+            )
+            report = self.parse_report(proc, expected_exit=1)
+            self.assertEqual(report["result"], "failed")
+            self.assertEqual(
+                report["clients"]["gentle_shell"],
+                {"status": "failed", "reason": "config_invalid"},
+            )
+            self.assertEqual(_tree_state(self.gentle_dir(home)), gentle_before)
+
+    # -- partial and complete failures ---------------------------------
+
+    def test_partial_failure_updates_good_profiles_and_leaves_corrupt_untouched(self):
+        pi = self.make_pi(
+            {"opencode-go": {"type": "api_key", "key": "sk-old"}}
+        )
+        gentle = self.make_gentle(raw=b"{not-json")
+        hermes = self.make_hermes("OPENCODE_GO_API_KEY=sk-old\n")
+        gentle_before = _tree_state(self.gentle_dir())
+
+        proc = self.run_cli(b"sk-fabricated-partial\n")
+        report = self.parse_report(proc, expected_exit=4)
+
+        self.assertEqual(report["result"], "partial")
+        self.assertFalse(report["ok"])
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "updated", "reason": "updated"},
+        )
+        self.assertEqual(
+            report["clients"]["gentle_shell"],
+            {"status": "failed", "reason": "corrupt_json"},
+        )
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "updated", "reason": "updated"},
+        )
+        self.assertEqual(
+            self.read_json(pi)["opencode-go"],
+            {"type": "api_key", "key": "sk-fabricated-partial"},
+        )
+        self.assertEqual(
+            hermes.read_text(encoding="utf-8"),
+            "OPENCODE_GO_API_KEY=sk-fabricated-partial\n",
+        )
+        self.assertEqual(_tree_state(self.gentle_dir()), gentle_before)
+        self.assertNotIn(b"sk-fabricated-partial", proc.stdout + proc.stderr)
+
+    def test_all_failed_returns_failed_with_unchanged_files(self):
+        self.make_pi(raw=b"[]")
+        self.make_gentle(raw='{"opencode-go": "not-an-object"}'.encode("utf-8"))
+        self.make_hermes("OPENCODE_GO_API_KEY=a\nOPENCODE_GO_API_KEY=b\n")
+        before = _tree_state(self.home)
+
+        proc = self.run_cli(b"sk-fabricated-allfail\n")
+        report = self.parse_report(proc, expected_exit=1)
+
+        self.assertEqual(report["result"], "failed")
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "failed", "reason": "corrupt_json"},
+        )
+        self.assertEqual(
+            report["clients"]["gentle_shell"],
+            {"status": "failed", "reason": "corrupt_json"},
+        )
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "failed", "reason": "ambiguous_env_key"},
+        )
+        self.assertEqual(_tree_state(self.home), before)
+
+    def test_failed_pi_profile_fails_shared_gentle_shell(self):
+        self.make_pi(raw=b"corrupt")
+        config = self.gentle_config()
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('{"home": "link"}\n', encoding="utf-8")
+
+        proc = self.run_cli(b"sk-fabricated-shared-fail\n")
+        report = self.parse_report(proc, expected_exit=1)
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "failed", "reason": "corrupt_json"},
+        )
+        self.assertEqual(
+            report["clients"]["gentle_shell"],
+            {"status": "failed", "reason": "shared_profile_failed"},
+        )
+
+    def test_malformed_credentials_and_duplicate_json_keys_are_refused(self):
+        cases = [
+            ("duplicate-provider", b'{"opencode-go":{"type":"api_key","key":"a"},"opencode-go":{"type":"api_key","key":"b"}}'),
+            ("bad-credential", b'{"opencode-go":{"type":"api_key","key":"a"},"other":"oops"}'),
+            ("bad-oauth", b'{"other":{"type":"oauth","access":"a","refresh":"r","expires":"soon"}}'),
+            ("invalid-utf8", b'{"other":{"type":"api_key","key":"\xff"}}'),
+        ]
+        for name, raw in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(
+                prefix="ogs-mal-"
+            ) as tmp:
+                home = Path(tmp)
+                auth = self.make_pi(raw=raw, home=home)
+                before = _tree_state(auth.parent)
+                proc = self.run_cli(b"sk-fabricated-malformed\n", home=home)
+                report = self.parse_report(proc, expected_exit=1)
+                self.assertEqual(
+                    report["clients"]["pi"],
+                    {"status": "failed", "reason": "corrupt_json"},
+                )
+                self.assertEqual(_tree_state(auth.parent), before)
+
+    def test_corrupt_hermes_env_is_refused(self):
+        cases = [
+            ("duplicate", b"OPENCODE_GO_API_KEY=a\nOPENCODE_GO_API_KEY=b\n"),
+            ("quoted-key", b'"OPENCODE_GO_API_KEY"=a\n'),
+            ("unclosed-quote", b'OTHER="unterminated\nOPENCODE_GO_API_KEY=a\n'),
+            ("nul-byte", b"OPENCODE_GO_API_KEY=a\x00b\n"),
+            ("invalid-utf8", b"OPENCODE_GO_API_KEY=\xff\n"),
+        ]
+        for name, raw in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(
+                prefix="ogs-mal-"
+            ) as tmp:
+                home = Path(tmp)
+                env_path = self.make_hermes(raw=raw, home=home)
+                before = _tree_state(env_path.parent)
+                proc = self.run_cli(b"sk-fabricated-malformed\n", home=home)
+                report = self.parse_report(proc, expected_exit=1)
+                expected_reason = (
+                    "ambiguous_env_key" if name in ("duplicate", "quoted-key") else "corrupt_env"
+                )
+                self.assertEqual(
+                    report["clients"]["hermes"],
+                    {"status": "failed", "reason": expected_reason},
+                )
+                self.assertEqual(_tree_state(env_path.parent), before)
+
+    # -- symlink safety -------------------------------------------------
+
+    def test_symlinked_credential_file_outside_profile_is_refused(self):
+        outside = self.scratch / "outside-sentinel"
+        outside.write_bytes(b"OPENCODE_GO_API_KEY=sentinel-outside\n")
+        outside_before = outside.read_bytes()
+        self.hermes_dir().mkdir(parents=True)
+        try:
+            os.symlink(outside, self.hermes_env())
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+        before = _tree_state(self.hermes_dir())
+
+        proc = self.run_cli(b"sk-fabricated-symlink-refused\n")
+        report = self.parse_report(proc, expected_exit=1)
+        self.assertEqual(report["result"], "failed")
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "failed", "reason": "symlink_refused"},
+        )
+        self.assertEqual(outside.read_bytes(), outside_before)
+        self.assertEqual(_tree_state(self.hermes_dir()), before)
+
+    def test_symlinked_profile_directory_to_unknown_target_is_refused(self):
+        target = self.scratch / "outside-profile"
+        target.mkdir()
+        (target / "auth.json").write_bytes(b'{"opencode-go":{"type":"api_key","key":"old"}}')
+        before = _tree_state(target)
+        self.pi_dir().parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(target, self.pi_dir())
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+        # Parent .pi must exist because symlink target is created via parent.
+        proc = self.run_cli(b"sk-fabricated-dirlink\n")
+        report = self.parse_report(proc, expected_exit=1)
+        self.assertEqual(
+            report["clients"]["pi"],
+            {"status": "failed", "reason": "symlink_refused"},
+        )
+        self.assertEqual(_tree_state(target), before)
+
+    # -- token input and CLI boundary ----------------------------------
+
+    def test_invalid_tokens_are_rejected_without_echo_or_side_effects(self):
+        self.make_pi({"opencode-go": {"type": "api_key", "key": "sk-old-a"}})
+        self.make_gentle({"opencode-go": {"type": "api_key", "key": "sk-old-a"}})
+        self.make_hermes("OPENCODE_GO_API_KEY=sk-old-a\n")
+        before = _tree_state(self.home)
+        invalid_inputs = [
+            b"",
+            b"\n",
+            b"sk-valid\nsk-second\n",
+            b"sk-valid\n\n",
+            b" sk-valid\n",
+            b"sk-valid \n",
+            b"sk-valid\r",
+            b"sk-bad token\n",
+            b"sk-bad\x00token\n",
+            b'sk-"quoted"\n',
+            b"sk-$ENV\n",
+            b"!command\n",
+            b"sk-\xc3\xa9\n",
+            b"a" * 513 + b"\n",
+        ]
+        for payload in invalid_inputs:
+            with self.subTest(payload=payload[:20]):
+                proc = self.run_cli(payload)
+                report = self.parse_report(proc, expected_exit=2)
+                self.assertEqual(report["result"], "invalid_input")
+                self.assertFalse(report["ok"])
+                for client in CLIENTS:
+                    self.assertEqual(
+                        report["clients"][client],
+                        {"status": "skipped", "reason": "not_attempted"},
+                    )
+                self.assertEqual(_tree_state(self.home), before)
+                self.assertEqual(proc.stderr, b"")
+                for fragment in (b"sk-valid", b"sk-bad", b"sk-old-a", b"command"):
+                    self.assertNotIn(fragment, proc.stdout + proc.stderr)
+
+    def test_arguments_are_rejected_and_env_key_is_not_used(self):
+        auth = self.make_pi()
+        proc = self.run_cli(
+            b"sk-stdin-wins\n",
+            args=("sk-argv-must-not-work",),
+            env_extra={"OPENCODE_GO_API_KEY": "sk-env-must-not-work"},
+        )
+        report = self.parse_report(proc, expected_exit=2)
+        self.assertEqual(report["result"], "invalid_input")
+        self.assertFalse(auth.exists())
+        self.assertNotIn(b"sk-argv-must-not-work", proc.stdout + proc.stderr)
+
+        proc = self.run_cli(
+            b"sk-stdin-wins\n",
+            env_extra={"OPENCODE_GO_API_KEY": "sk-env-must-not-work"},
+        )
+        self.parse_report(proc, expected_exit=0)
+        self.assertEqual(
+            self.read_json(auth)["opencode-go"],
+            {"type": "api_key", "key": "sk-stdin-wins"},
+        )
+        self.assertNotIn("sk-env-must-not-work", auth.read_text(encoding="utf-8"))
+
+    # -- formatting and preservation -----------------------------------
+
+    def test_hermes_preserves_unrelated_lines_no_final_newline_and_crlf_bom(self):
+        auth = {"opencode-go": {"type": "api_key", "key": "sk-old"}}
+        self.make_pi(auth)
+        self.make_gentle(auth)
+        raw = (
+            b"\xef\xbb\xbf# comment\r\n"
+            b"OPENCODE_ZEN_API_KEY=zen-keep\r\n"
+            b"export OTHER_PROVIDER=keep-me\r\n"
+            b"OPENCODE_GO_API_KEY=old-a\r\n"
+            b"LAST_VAR=no-final-newline"
+        )
+        env_path = self.make_hermes(raw=raw)
+
+        proc = self.run_cli(b"sk-fabricated-crlf\n")
+        self.parse_report(proc, expected_exit=0)
+
+        updated = env_path.read_bytes()
+        self.assertTrue(updated.startswith(b"\xef\xbb\xbf# comment\r\n"))
+        self.assertIn(b"OPENCODE_ZEN_API_KEY=zen-keep\r\n", updated)
+        self.assertIn(b"export OTHER_PROVIDER=keep-me\r\n", updated)
+        self.assertIn(b"OPENCODE_GO_API_KEY=sk-fabricated-crlf\r\n", updated)
+        self.assertTrue(updated.endswith(b"LAST_VAR=no-final-newline"))
+        self.assertNotIn(b"old-a", updated)
+
+        # Append to an existing file whose last line has no newline.
+        env_path.write_bytes(b"OTHER=keep\nLAST=no-newline")
+        proc = self.run_cli(b"sk-fabricated-append\n")
+        self.parse_report(proc, expected_exit=0)
+        self.assertEqual(
+            env_path.read_bytes(),
+            b"OTHER=keep\nLAST=no-newline\nOPENCODE_GO_API_KEY=sk-fabricated-append\n",
+        )
+
+    def test_pi_preserves_unrelated_provider_entries_and_insertion_shape(self):
+        auth = self.make_pi(
+            {
+                "first": {"type": "api_key", "key": "keep-first", "env": {"A": "B"}},
+                "opencode-go": {"type": "api_key", "key": "old"},
+                "oauth-provider": {
+                    "type": "oauth",
+                    "access": "access-keep",
+                    "refresh": "refresh-keep",
+                    "expires": 1234567890,
+                },
+            }
+        )
+        self.make_gentle({"opencode-go": {"type": "api_key", "key": "old"}})
+        proc = self.run_cli(b"sk-fabricated-preserve-pi\n")
+        self.parse_report(proc, expected_exit=0)
+
+        data = self.read_json(auth)
+        self.assertEqual(list(data.keys()), ["first", "opencode-go", "oauth-provider"])
+        self.assertEqual(
+            data["first"],
+            {"type": "api_key", "key": "keep-first", "env": {"A": "B"}},
+        )
+        self.assertEqual(
+            data["oauth-provider"],
+            {
+                "type": "oauth",
+                "access": "access-keep",
+                "refresh": "refresh-keep",
+                "expires": 1234567890,
+            },
+        )
+        self.assertEqual(data["opencode-go"], {"type": "api_key", "key": "sk-fabricated-preserve-pi"})
+
+    def test_documented_callable_uses_explicit_home_and_returns_report(self):
+        module = self.load_receiver()
+        decoy_temp = tempfile.TemporaryDirectory(prefix="ogs-decoy-")
+        self.addCleanup(decoy_temp.cleanup)
+        decoy = Path(decoy_temp.name)
+        (decoy / ".hermes").mkdir()
+        decoy_before = _tree_state(decoy)
+        auth = self.make_pi()
+        self.make_gentle()
+        self.make_hermes()
+
+        with mock.patch.dict(
+            os.environ, {"HOME": str(decoy), "USERPROFILE": str(decoy)}, clear=False
+        ):
+            result = module.apply_key("sk-fabricated-callable", home=self.home)
+
+        self.assertEqual(
+            set(result), {"schema", "ok", "result", "exit_code", "clients"}
+        )
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["result"], "updated")
+        self.assertEqual(
+            self.read_json(auth)["opencode-go"],
+            {"type": "api_key", "key": "sk-fabricated-callable"},
+        )
+        self.assertEqual(_tree_state(decoy), decoy_before)
+
+        with mock.patch.dict(
+            os.environ, {"HOME": str(decoy), "USERPROFILE": str(decoy)}, clear=False
+        ):
+            invalid = module.apply_key("bad token", home=self.home)
+        self.assertEqual(invalid["result"], "invalid_input")
+        self.assertEqual(invalid["exit_code"], 2)
+        self.assertEqual(_tree_state(decoy), decoy_before)
+
+        with mock.patch.dict(
+            os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}, clear=False
+        ):
+            default_result = module.apply_key("sk-fabricated-default-home")
+        self.assertEqual(default_result["exit_code"], 0)
+        self.assertEqual(
+            self.read_json(auth)["opencode-go"],
+            {"type": "api_key", "key": "sk-fabricated-default-home"},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
