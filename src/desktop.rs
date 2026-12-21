@@ -8,9 +8,7 @@
 
 use crate::fleet::{self, DeviceId, FleetReport, FleetResult, Transport, Usernames};
 use crate::receiver::{self, ClientReport, Reason, Status};
-use crate::store::{
-    default_account_name, normalize_account_name, KeyringError, Slot, StoredAccount, TokenStore,
-};
+use crate::store::{normalize_account_name, KeyringError, StoredAccount, TokenStore};
 use gtk::atk::prelude::AtkObjectExt;
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -39,6 +37,8 @@ const NAME_RULE: &str = "Account name was not saved: use 1-200 characters withou
 const DUPLICATE_NAME_RULE: &str =
     "That name is already used by another account. Choose a unique name.";
 const HEADERS: [&str; 5] = ["Device", "Pi", "Gentle Shell", "Hermes", "Device result"];
+const EMPTY_ACCOUNTS_PROMPT: &str =
+    "No saved accounts yet. Enter an account name and token above, then click Add account.";
 
 pub trait Dispatcher: Send + Sync {
     fn dispatch(
@@ -84,19 +84,6 @@ impl AccountEntry {
     }
 }
 
-fn placeholder_accounts() -> Vec<AccountEntry> {
-    Slot::ALL
-        .iter()
-        .map(|slot| AccountEntry {
-            slot: slot.as_str().to_string(),
-            name: default_account_name(slot.as_str()),
-            token: None,
-            invalid: false,
-            stored: false,
-        })
-        .collect()
-}
-
 fn account_sort_key(slot: &str) -> (u8, &str) {
     match slot {
         "A" => (0, slot),
@@ -111,9 +98,12 @@ struct Widgets {
     keyring_banner: gtk::Box,
     keyring_message: gtk::Label,
     retry_button: gtk::Button,
-    account_list: gtk::Box,
+    account_list: gtk::ListBox,
     account_scroller: gtk::ScrolledWindow,
-    account_radios: Rc<RefCell<BTreeMap<String, gtk::RadioButton>>>,
+    account_active_summary: gtk::Label,
+    account_empty_label: gtk::Label,
+    account_rows: Rc<RefCell<BTreeMap<String, gtk::ListBoxRow>>>,
+    account_active_labels: Rc<RefCell<BTreeMap<String, gtk::Label>>>,
     account_state_labels: Rc<RefCell<BTreeMap<String, gtk::Label>>>,
     account_name_labels: Rc<RefCell<BTreeMap<String, gtk::Label>>>,
     new_name_entry: gtk::Entry,
@@ -139,6 +129,7 @@ struct State {
     dispatch: Arc<dyn Dispatcher>,
     accounts: Vec<AccountEntry>,
     selected_slot: String,
+    preferred_slot: String,
     keyring_error: Option<KeyringError>,
     keyring_failed: bool,
     running: bool,
@@ -158,8 +149,9 @@ impl State {
         Self {
             store,
             dispatch,
-            accounts: placeholder_accounts(),
-            selected_slot: "A".to_string(),
+            accounts: Vec::new(),
+            selected_slot: String::new(),
+            preferred_slot: String::new(),
             keyring_error: None,
             keyring_failed: false,
             running: false,
@@ -168,7 +160,7 @@ impl State {
             syncing: false,
             confirm_dialog: None,
             selection_snapshot: Vec::new(),
-            account_snapshot: "A".to_string(),
+            account_snapshot: String::new(),
             usernames_snapshot: BTreeMap::new(),
             run_id: 0,
             revision: 0,
@@ -196,7 +188,7 @@ pub struct SwitcherApp {
     pub keyring_banner: gtk::Box,
     pub keyring_message: gtk::Label,
     pub retry_button: gtk::Button,
-    pub account_list: gtk::Box,
+    pub account_list: gtk::ListBox,
     pub account_scroller: gtk::ScrolledWindow,
     pub new_name_entry: gtk::Entry,
     pub token_entry: gtk::Entry,
@@ -214,7 +206,10 @@ pub struct SwitcherApp {
     pub result_detail: gtk::Label,
     pub results_grid: gtk::Grid,
     pub result_restart: gtk::Label,
-    account_radios: Rc<RefCell<BTreeMap<String, gtk::RadioButton>>>,
+    account_active_summary: gtk::Label,
+    account_empty_label: gtk::Label,
+    account_rows: Rc<RefCell<BTreeMap<String, gtk::ListBoxRow>>>,
+    account_active_labels: Rc<RefCell<BTreeMap<String, gtk::Label>>>,
     account_state_labels: Rc<RefCell<BTreeMap<String, gtk::Label>>>,
     account_name_labels: Rc<RefCell<BTreeMap<String, gtk::Label>>>,
     shared: Rc<RefCell<State>>,
@@ -391,12 +386,24 @@ fn build_widgets() -> Widgets {
     account_box.set_border_width(6);
     account_frame.add(&account_box);
 
+    let account_active_summary = label("Active for Apply: none");
+    accessible(&account_active_summary, "Active account for Apply");
+    account_box.pack_start(&account_active_summary, false, false, 0);
+
+    let account_empty_label = label(EMPTY_ACCOUNTS_PROMPT);
+    accessible(&account_empty_label, "No saved accounts yet");
+    account_box.pack_start(&account_empty_label, false, false, 0);
+
     let account_scroller =
         gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     account_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     account_scroller.set_min_content_height(96);
     account_scroller.set_max_content_height(160);
-    let account_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let account_list = gtk::ListBox::new();
+    account_list.set_selection_mode(gtk::SelectionMode::Single);
+    account_list.set_activate_on_single_click(true);
+    account_list.set_can_focus(true);
+    accessible(&account_list, "Saved accounts list");
     account_scroller.add(&account_list);
     account_box.pack_start(&account_scroller, false, false, 0);
 
@@ -549,7 +556,10 @@ fn build_widgets() -> Widgets {
         retry_button,
         account_list,
         account_scroller,
-        account_radios: Rc::new(RefCell::new(BTreeMap::new())),
+        account_active_summary,
+        account_empty_label,
+        account_rows: Rc::new(RefCell::new(BTreeMap::new())),
+        account_active_labels: Rc::new(RefCell::new(BTreeMap::new())),
         account_state_labels: Rc::new(RefCell::new(BTreeMap::new())),
         account_name_labels: Rc::new(RefCell::new(BTreeMap::new())),
         new_name_entry,
@@ -595,6 +605,8 @@ impl SwitcherApp {
             retry_button: widgets.retry_button.clone(),
             account_list: widgets.account_list.clone(),
             account_scroller: widgets.account_scroller.clone(),
+            account_active_summary: widgets.account_active_summary.clone(),
+            account_empty_label: widgets.account_empty_label.clone(),
             new_name_entry: widgets.new_name_entry.clone(),
             token_entry: widgets.token_entry.clone(),
             add_button: widgets.add_button.clone(),
@@ -611,7 +623,8 @@ impl SwitcherApp {
             result_detail: widgets.result_detail.clone(),
             results_grid: widgets.results_grid.clone(),
             result_restart: widgets.result_restart.clone(),
-            account_radios: widgets.account_radios.clone(),
+            account_rows: widgets.account_rows.clone(),
+            account_active_labels: widgets.account_active_labels.clone(),
             account_state_labels: widgets.account_state_labels.clone(),
             account_name_labels: widgets.account_name_labels.clone(),
             shared,
@@ -671,14 +684,6 @@ impl SwitcherApp {
             .map(|account| account.name.clone())
     }
 
-    pub fn account_radio(&self, slot: &str) -> Option<gtk::RadioButton> {
-        self.account_radios.borrow().get(slot).cloned()
-    }
-
-    pub fn account_radio_widgets(&self) -> Vec<gtk::RadioButton> {
-        self.account_radios.borrow().values().cloned().collect()
-    }
-
     pub fn account_state_label(&self, slot: &str) -> Option<gtk::Label> {
         self.account_state_labels.borrow().get(slot).cloned()
     }
@@ -703,7 +708,10 @@ impl Widgets {
             retry_button: app.retry_button.clone(),
             account_list: app.account_list.clone(),
             account_scroller: app.account_scroller.clone(),
-            account_radios: app.account_radios.clone(),
+            account_active_summary: app.account_active_summary.clone(),
+            account_empty_label: app.account_empty_label.clone(),
+            account_rows: app.account_rows.clone(),
+            account_active_labels: app.account_active_labels.clone(),
             account_state_labels: app.account_state_labels.clone(),
             account_name_labels: app.account_name_labels.clone(),
             new_name_entry: app.new_name_entry.clone(),
@@ -775,6 +783,26 @@ fn connect_signals(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         widgets.select_all_check.connect_toggled(move |_| {
             on_select_all_toggled(&bound_widgets, &bound_shared);
         });
+    }
+    {
+        let bound_widgets = widgets.clone();
+        let bound_shared = Rc::clone(shared);
+        widgets
+            .account_list
+            .connect_row_selected(move |_list, row| {
+                if let Some(row) = row {
+                    on_account_selected(&bound_widgets, &bound_shared, row);
+                }
+            });
+    }
+    {
+        let bound_widgets = widgets.clone();
+        let bound_shared = Rc::clone(shared);
+        widgets
+            .account_list
+            .connect_key_press_event(move |list, event| {
+                on_account_key_press(list, &bound_widgets, &bound_shared, event)
+            });
     }
     for check in widgets.device_checks.values() {
         let bound_widgets = widgets.clone();
@@ -848,10 +876,11 @@ fn selected_usernames(widgets: &Widgets, ids: &[DeviceId]) -> BTreeMap<String, S
 }
 
 fn rebuild_account_list(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
-    for child in widgets.account_list.children() {
-        widgets.account_list.remove(&child);
+    for row in widgets.account_list.children() {
+        widgets.account_list.remove(&row);
     }
-    widgets.account_radios.borrow_mut().clear();
+    widgets.account_rows.borrow_mut().clear();
+    widgets.account_active_labels.borrow_mut().clear();
     widgets.account_state_labels.borrow_mut().clear();
     widgets.account_name_labels.borrow_mut().clear();
 
@@ -871,70 +900,100 @@ fn rebuild_account_list(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         (state.selected_slot.clone(), entries)
     };
 
-    let mut first: Option<gtk::RadioButton> = None;
-    let mut created: Vec<(String, gtk::RadioButton, gtk::Label, gtk::Label)> = Vec::new();
+    let mut created = Vec::new();
     for (slot, name, state_text) in entries {
-        let radio = match &first {
-            Some(first_radio) => gtk::RadioButton::from_widget(first_radio),
-            None => {
-                let radio = gtk::RadioButton::new();
-                first = Some(radio.clone());
-                radio
-            }
-        };
+        let row = gtk::ListBoxRow::new();
+        row.set_activatable(true);
+        row.set_selectable(true);
+        row.set_tooltip_text(Some(&name));
+        accessible(&row, &format!("Select account {name}"));
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.set_border_width(4);
+        let active_label = label("");
+        active_label.set_width_chars(7);
+        active_label.set_line_wrap(false);
+        active_label.set_valign(gtk::Align::Center);
         let name_label = label(&name);
         name_label.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
         name_label.set_max_width_chars(32);
         name_label.set_hexpand(true);
         name_label.set_xalign(0.0);
-        radio.add(&name_label);
-        accessible(&radio, &format!("Select account {name}"));
-        radio.set_tooltip_text(Some(&name));
         let state_label = label(state_text);
         state_label.set_line_wrap(false);
         state_label.set_valign(gtk::Align::Start);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row.pack_start(&radio, true, true, 0);
-        row.pack_start(&state_label, false, false, 0);
-        widgets.account_list.pack_start(&row, false, false, 0);
-        created.push((slot, radio, state_label, name_label));
+        content.pack_start(&active_label, false, false, 0);
+        content.pack_start(&name_label, true, true, 0);
+        content.pack_start(&state_label, false, false, 0);
+        row.add(&content);
+        widgets.account_list.add(&row);
+        created.push((slot, row, active_label, state_label, name_label));
     }
 
-    {
-        let mut state = shared.borrow_mut();
-        state.syncing = true;
-        for (slot, radio, _, _) in &created {
-            if *slot == selected_slot {
-                radio.set_active(true);
-            }
-        }
-        state.syncing = false;
-    }
-    for (slot, radio, state_label, name_label) in created {
-        {
-            let bound_widgets = widgets.clone();
-            let bound_shared = Rc::clone(shared);
-            let bound_slot = slot.clone();
-            radio.connect_toggled(move |radio| {
-                if radio.is_active() {
-                    on_account_toggled(&bound_widgets, &bound_shared, &bound_slot);
-                }
-            });
-        }
+    for (slot, row, active_label, state_label, name_label) in &created {
         widgets
-            .account_radios
+            .account_rows
             .borrow_mut()
-            .insert(slot.clone(), radio);
+            .insert(slot.clone(), row.clone());
+        widgets
+            .account_active_labels
+            .borrow_mut()
+            .insert(slot.clone(), active_label.clone());
         widgets
             .account_state_labels
             .borrow_mut()
-            .insert(slot.clone(), state_label);
+            .insert(slot.clone(), state_label.clone());
         widgets
             .account_name_labels
             .borrow_mut()
-            .insert(slot, name_label);
+            .insert(slot.clone(), name_label.clone());
     }
+    shared.borrow_mut().syncing = true;
+    let target = widgets.account_rows.borrow().get(&selected_slot).cloned();
+    if let Some(row) = target {
+        widgets.account_list.select_row(Some(&row));
+    } else {
+        widgets.account_list.select_row(None::<&gtk::ListBoxRow>);
+    }
+    shared.borrow_mut().syncing = false;
     widgets.account_list.show_all();
+}
+
+fn refresh_account_markers(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
+    let (selected_slot, entries) = {
+        let state = shared.borrow();
+        let entries: Vec<(String, String)> = state
+            .accounts
+            .iter()
+            .map(|account| (account.slot.clone(), account.name.clone()))
+            .collect();
+        (state.selected_slot.clone(), entries)
+    };
+    let active_labels = widgets.account_active_labels.borrow();
+    let rows = widgets.account_rows.borrow();
+    let mut active_name: Option<String> = None;
+    for (slot, name) in entries {
+        let active = slot == selected_slot;
+        if active {
+            active_name = Some(name.clone());
+        }
+        if let Some(label) = active_labels.get(&slot) {
+            label.set_text(if active { "Active" } else { "" });
+        }
+        if let Some(row) = rows.get(&slot) {
+            accessible(
+                row,
+                &if active {
+                    format!("Active account {name}")
+                } else {
+                    format!("Select account {name}")
+                },
+            );
+        }
+    }
+    widgets.account_active_summary.set_text(&match active_name {
+        Some(name) => format!("Active for Apply: \"{name}\""),
+        None => "Active for Apply: none".to_string(),
+    });
 }
 
 fn refresh_account_state_labels(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
@@ -1000,9 +1059,19 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     widgets
         .rename_button
         .set_sensitive(editable && keyring_ok && selected_stored);
-    for radio in widgets.account_radios.borrow().values() {
-        radio.set_sensitive(editable);
+    widgets.account_list.set_sensitive(editable);
+    for row in widgets.account_rows.borrow().values() {
+        row.set_sensitive(editable);
     }
+    let accounts_empty = shared.borrow().accounts.is_empty();
+    let show_empty_prompt = accounts_empty && !keyring_failed;
+    widgets.account_empty_label.set_text(if show_empty_prompt {
+        EMPTY_ACCOUNTS_PROMPT
+    } else {
+        ""
+    });
+    widgets.account_empty_label.set_visible(show_empty_prompt);
+    widgets.account_scroller.set_visible(!accounts_empty);
     widgets.retry_button.set_sensitive(editable);
     widgets.select_all_check.set_sensitive(editable);
     for check in widgets.device_checks.values() {
@@ -1048,13 +1117,22 @@ fn update_controls(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         )
     };
     widgets.apply_hint.set_text(&hint);
+    refresh_account_markers(widgets, shared);
 }
 
 fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
-    let previous_selected = shared.borrow().selected_slot.clone();
+    let previous_selected = {
+        let state = shared.borrow();
+        if state.selected_slot.is_empty() {
+            state.preferred_slot.clone()
+        } else {
+            state.selected_slot.clone()
+        }
+    };
     {
         let mut state = shared.borrow_mut();
-        state.accounts = placeholder_accounts();
+        state.accounts.clear();
+        state.selected_slot = String::new();
         state.keyring_error = None;
         state.keyring_failed = false;
         state.revision = state.revision.wrapping_add(1);
@@ -1070,11 +1148,8 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
                 let mut state = shared.borrow_mut();
                 state.keyring_failed = true;
                 state.keyring_error = Some(error);
-                state.selected_slot = if Slot::parse(&previous_selected).is_some() {
-                    previous_selected
-                } else {
-                    "A".to_string()
-                };
+                state.selected_slot = String::new();
+                state.preferred_slot = previous_selected;
             }
             apply_keyring_visibility(widgets, Some(error));
             rebuild_account_list(widgets, shared);
@@ -1087,16 +1162,14 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
                 if accounts.iter().any(|account| account.slot == slot) {
                     continue;
                 }
-                let (token, invalid, stored) = match token {
-                    Some(token) => {
-                        if receiver::valid_token(token.as_str()) {
-                            (Some(token), false, true)
-                        } else {
-                            invalid_names.push(name.clone());
-                            (None, true, true)
-                        }
-                    }
-                    None => (None, false, false),
+                let Some(token) = token else {
+                    continue;
+                };
+                let (token, invalid, stored) = if receiver::valid_token(token.as_str()) {
+                    (Some(token), false, true)
+                } else {
+                    invalid_names.push(name.clone());
+                    (None, true, true)
                 };
                 accounts.push(AccountEntry {
                     slot,
@@ -1106,33 +1179,26 @@ fn load_slots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
                     stored,
                 });
             }
-            for slot in Slot::ALL {
-                let id = slot.as_str();
-                if !accounts.iter().any(|account| account.slot == id) {
-                    accounts.push(AccountEntry {
-                        slot: id.to_string(),
-                        name: default_account_name(id),
-                        token: None,
-                        invalid: false,
-                        stored: false,
-                    });
-                }
-            }
             accounts.sort_by(|left, right| {
                 account_sort_key(&left.slot).cmp(&account_sort_key(&right.slot))
             });
-            let selected = if accounts
-                .iter()
-                .any(|account| account.slot == previous_selected)
+            let selected = if !previous_selected.is_empty()
+                && accounts
+                    .iter()
+                    .any(|account| account.slot == previous_selected)
             {
                 previous_selected
             } else {
-                "A".to_string()
+                accounts
+                    .first()
+                    .map(|account| account.slot.clone())
+                    .unwrap_or_default()
             };
             {
                 let mut state = shared.borrow_mut();
                 state.accounts = accounts;
-                state.selected_slot = selected;
+                state.selected_slot = selected.clone();
+                state.preferred_slot = selected;
                 state.keyring_error = None;
                 state.keyring_failed = false;
                 state.revision = state.revision.wrapping_add(1);
@@ -1188,10 +1254,17 @@ fn restore_snapshots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
             }
         }
     }
-    if let Some(radio) = widgets.account_radios.borrow().get(&account_slot) {
-        if !radio.is_active() {
-            radio.set_active(true);
+    if let Some(row) = widgets.account_rows.borrow().get(&account_slot).cloned() {
+        let already_selected = widgets
+            .account_list
+            .selected_row()
+            .map(|selected| selected == row)
+            .unwrap_or(false);
+        if !already_selected {
+            widgets.account_list.select_row(Some(&row));
         }
+    } else if !account_slot.is_empty() {
+        widgets.account_list.select_row(None::<&gtk::ListBoxRow>);
     }
     let all_selected = !widgets.device_checks.is_empty()
         && widgets
@@ -1202,7 +1275,50 @@ fn restore_snapshots(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     shared.borrow_mut().syncing = false;
 }
 
-fn on_account_toggled(widgets: &Widgets, shared: &Rc<RefCell<State>>, slot: &str) {
+fn on_account_key_press(
+    list: &gtk::ListBox,
+    widgets: &Widgets,
+    shared: &Rc<RefCell<State>>,
+    event: &gtk::gdk::EventKey,
+) -> gtk::glib::Propagation {
+    if shared.borrow().running {
+        return gtk::glib::Propagation::Stop;
+    }
+    let rows: Vec<gtk::ListBoxRow> = widgets
+        .account_list
+        .children()
+        .into_iter()
+        .filter_map(|child| child.downcast::<gtk::ListBoxRow>().ok())
+        .collect();
+    if rows.is_empty() {
+        return gtk::glib::Propagation::Proceed;
+    }
+    let current = list
+        .selected_row()
+        .and_then(|selected| rows.iter().position(|row| *row == selected));
+    let key = event.keyval();
+    let target = if key == gtk::gdk::keys::constants::Up {
+        current.map(|index| index.saturating_sub(1)).unwrap_or(0)
+    } else if key == gtk::gdk::keys::constants::Down {
+        current
+            .map(|index| (index + 1).min(rows.len() - 1))
+            .unwrap_or(0)
+    } else if key == gtk::gdk::keys::constants::Home {
+        0
+    } else if key == gtk::gdk::keys::constants::End {
+        rows.len() - 1
+    } else {
+        return gtk::glib::Propagation::Proceed;
+    };
+    if let Some(row) = rows.get(target) {
+        if list.selected_row().as_ref() != Some(row) {
+            list.select_row(Some(row));
+        }
+    }
+    gtk::glib::Propagation::Stop
+}
+
+fn on_account_selected(widgets: &Widgets, shared: &Rc<RefCell<State>>, row: &gtk::ListBoxRow) {
     let (syncing, running) = {
         let state = shared.borrow();
         (state.syncing, state.running)
@@ -1210,6 +1326,15 @@ fn on_account_toggled(widgets: &Widgets, shared: &Rc<RefCell<State>>, slot: &str
     if syncing {
         return;
     }
+    let Some(slot) = widgets
+        .account_rows
+        .borrow()
+        .iter()
+        .find(|(_, candidate)| *candidate == row)
+        .map(|(slot, _)| slot.clone())
+    else {
+        return;
+    };
     if running {
         restore_snapshots(widgets, shared);
         return;
@@ -1217,7 +1342,8 @@ fn on_account_toggled(widgets: &Widgets, shared: &Rc<RefCell<State>>, slot: &str
     let changed = {
         let mut state = shared.borrow_mut();
         if state.selected_slot != slot {
-            state.selected_slot = slot.to_string();
+            state.selected_slot = slot.clone();
+            state.preferred_slot = slot;
             true
         } else {
             false
@@ -1336,6 +1462,10 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         Ok(slot) => {
             {
                 let mut state = shared.borrow_mut();
+                let keep_selection = state
+                    .accounts
+                    .iter()
+                    .any(|account| account.slot == state.selected_slot);
                 state.accounts.push(AccountEntry {
                     slot: slot.clone(),
                     name: name.clone(),
@@ -1346,7 +1476,10 @@ fn on_add_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
                 state.accounts.sort_by(|left, right| {
                     account_sort_key(&left.slot).cmp(&account_sort_key(&right.slot))
                 });
-                state.selected_slot = slot;
+                if !keep_selection {
+                    state.selected_slot = slot;
+                }
+                state.preferred_slot = state.selected_slot.clone();
                 state.revision = state.revision.wrapping_add(1);
             }
             widgets.new_name_entry.set_text("");

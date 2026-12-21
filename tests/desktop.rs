@@ -576,6 +576,69 @@ fn window_texts(app: &SwitcherApp) -> Vec<String> {
     texts
 }
 
+fn account_list_widget(app: &SwitcherApp) -> gtk::ListBox {
+    app.account_list
+        .clone()
+        .upcast::<gtk::Widget>()
+        .downcast::<gtk::ListBox>()
+        .ok()
+        .expect("account list must be a native single-choice ListBox")
+}
+
+fn account_rows(app: &SwitcherApp) -> Vec<gtk::ListBoxRow> {
+    app.account_list
+        .children()
+        .into_iter()
+        .filter_map(|child| child.downcast::<gtk::ListBoxRow>().ok())
+        .collect()
+}
+
+fn row_labels(row: &gtk::ListBoxRow) -> Vec<String> {
+    let mut labels = Vec::new();
+    collect_label_texts(row.upcast_ref::<gtk::Widget>(), &mut labels);
+    labels
+}
+
+fn account_row_for(app: &SwitcherApp, slot: &str) -> Option<gtk::ListBoxRow> {
+    let name = app.account_name_for(slot)?;
+    account_rows(app).into_iter().find(|row| {
+        let mut labels = Vec::new();
+        collect_label_texts(row.upcast_ref::<gtk::Widget>(), &mut labels);
+        labels.iter().any(|text| text == &name)
+    })
+}
+
+fn select_account(app: &SwitcherApp, slot: &str) {
+    let row =
+        account_row_for(app, slot).unwrap_or_else(|| panic!("missing account row for slot {slot}"));
+    account_list_widget(app).select_row(Some(&row));
+    drain_events();
+}
+
+fn send_key(app: &SwitcherApp, keyval: gtk::gdk::keys::Key) {
+    let mut event = gtk::gdk::Event::new(gtk::gdk::EventType::KeyPress);
+    if let Some(key) = event.downcast_mut::<gtk::gdk::EventKey>() {
+        let raw = key.as_mut();
+        raw.keyval = *keyval;
+        raw.state = 0;
+        raw.send_event = 1;
+    }
+    assert!(app
+        .account_list
+        .emit_by_name::<bool>("key-press-event", &[&event]));
+    drain_events();
+}
+
+fn assert_active_account(app: &SwitcherApp, slot: &str, name: &str) {
+    assert_eq!(app.selected_account_slot(), slot);
+    assert_eq!(app.selected_account_name().as_deref(), Some(name));
+    let list = account_list_widget(app);
+    let row = account_row_for(app, slot).expect("active account row");
+    assert_eq!(list.selected_row().as_ref(), Some(&row));
+    assert!(row_labels(&row).iter().any(|text| text == "Active"));
+    assert!(window_text(app).contains(&format!("Active for Apply: \"{name}\"")));
+}
+
 fn window_text(app: &SwitcherApp) -> String {
     window_texts(app).join("\n")
 }
@@ -651,7 +714,7 @@ fn empty_report() -> FleetReport {
 }
 
 #[test]
-fn initial_window_shows_six_devices_slots_and_no_online_claims() {
+fn initial_window_shows_six_devices_empty_account_prompt_and_no_online_claims() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let app = make_app(FakeStore::new(), Arc::new(FakeDispatch::default()));
@@ -695,17 +758,23 @@ fn initial_window_shows_six_devices_slots_and_no_online_claims() {
 
         assert!(!gtk::prelude::EntryExt::is_visible(&app.token_entry));
         assert_eq!(app.token_entry.input_purpose(), gtk::InputPurpose::Password);
-        assert_eq!(app.account_slots(), vec!["A", "B"]);
-        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
-        assert_eq!(
-            app.account_state_label("A").unwrap().text().as_str(),
-            "Empty"
-        );
-        assert_eq!(
-            app.account_state_label("B").unwrap().text().as_str(),
-            "Empty"
-        );
-        assert_eq!(app.apply_button.label().as_deref(), Some("Apply Slot A…"));
+        assert!(app.account_slots().is_empty());
+        assert!(app.account_names().is_empty());
+        assert!(account_rows(&app).is_empty());
+        assert!(app.account_state_label("A").is_none());
+        assert!(app.account_state_label("B").is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        let empty_text = window_text(&app);
+        assert!(empty_text.contains("No saved accounts yet"));
+        assert!(empty_text.contains("Add account"));
+        assert!(!empty_text.contains("Slot A"));
+        assert!(!empty_text.contains("Slot B"));
+        assert!(empty_text.contains("Active for Apply: none"));
+        assert!(app.add_button.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert_eq!(app.apply_button.label().as_deref(), Some("Apply…"));
         assert!(!app.apply_button.is_sensitive());
         assert!(app
             .apply_hint
@@ -738,21 +807,18 @@ fn initial_window_shows_six_devices_slots_and_no_online_claims() {
                 .map(|widget| widget.clone().upcast::<gtk::Widget>()),
         );
         widgets.extend(
-            app.account_radio_widgets()
+            account_rows(&app)
                 .into_iter()
-                .map(|widget| widget.upcast::<gtk::Widget>()),
+                .map(|row| row.upcast::<gtk::Widget>()),
         );
         for widget in widgets {
             let accessible = widget.accessible().expect("accessible object");
             assert!(!accessible.name().unwrap_or_default().is_empty());
         }
         assert_eq!(app.username_entries.len(), 6);
-
-        app.account_radio("B").expect("B radio").set_active(true);
+        app.apply_button.clicked();
         drain_events();
-        assert_eq!(app.selected_account_name().as_deref(), Some("Slot B"));
-        assert_eq!(app.apply_button.label().as_deref(), Some("Apply Slot B…"));
-        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
+        assert!(app.confirm_dialog().is_none());
     });
 }
 
@@ -815,12 +881,18 @@ fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
         app.token_entry.set_text(token_b);
         app.add_button.clicked();
         drain_events();
-        let backup_slot = app.selected_account_slot();
+        let backup_slot = app
+            .account_slots()
+            .into_iter()
+            .find(|slot| app.account_name_for(slot).as_deref() == Some("Backup"))
+            .expect("backup slot");
         assert_ne!(backup_slot, primary_slot);
         assert_eq!(
             store.account_entry(&backup_slot),
             Some(("Backup".to_string(), token_b.to_string()))
         );
+        assert_eq!(app.selected_account_slot(), primary_slot);
+        assert_active_account(&app, &primary_slot, "Primary");
         assert_eq!(app.token_entry.text().as_str(), "");
         assert_eq!(app.new_name_entry.text().as_str(), "");
         assert!(app
@@ -853,8 +925,9 @@ fn save_validates_masks_clears_and_replaces_slots_without_dispatch() {
         let _window_guard2 = WindowGuard(app2.window.clone());
         show_app(&app2);
         let names = app2.account_names();
-        assert!(names.contains(&"Primary".to_string()));
-        assert!(names.contains(&"Backup".to_string()));
+        assert_eq!(names, vec!["Primary", "Backup"]);
+        assert_eq!(app2.account_slots().len(), 2);
+        assert_eq!(app2.selected_account_name().as_deref(), Some("Primary"));
         assert!(app2
             .account_state_label(&primary_slot)
             .unwrap()
@@ -1354,23 +1427,27 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         assert!(!app.token_entry.is_sensitive());
         assert!(!app.apply_button.is_sensitive());
         assert!(!window_text(&app).contains(TOKENS[0].1));
-        assert_eq!(
-            app.account_state_label("A").unwrap().text().as_str(),
-            "Not loaded"
-        );
+        assert!(app.account_slots().is_empty());
+        assert!(account_rows(&app).is_empty());
+        assert!(app.account_state_label("A").is_none());
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert_eq!(app.apply_button.label().as_deref(), Some("Apply…"));
+        assert!(!window_text(&app).contains("Slot A"));
+        assert!(!window_text(&app).contains("No saved accounts yet"));
         assert_eq!(store.load_accounts_calls(), 1);
 
         store.set_load_failure(None);
         app.retry_button.clicked();
         drain_events();
+        assert_eq!(app.account_slots(), vec!["A"]);
+        assert_eq!(app.account_names(), vec!["Slot A"]);
         assert_eq!(
             app.account_state_label("A").unwrap().text().as_str(),
             "Saved in keyring"
         );
-        assert_eq!(
-            app.account_state_label("B").unwrap().text().as_str(),
-            "Empty"
-        );
+        assert!(app.account_state_label("B").is_none());
+        assert_eq!(app.selected_account_slot(), "A");
         assert!(!gtk::prelude::WidgetExt::is_visible(&app.keyring_message));
         assert!(!gtk::prelude::WidgetExt::is_visible(&app.retry_button));
         assert!(app.add_button.is_sensitive());
@@ -1386,6 +1463,10 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         for fragment in ["private", "/home/secret", TOKENS[0].1, "RuntimeError"] {
             assert!(!text2.contains(fragment));
         }
+        assert!(app2.account_slots().is_empty());
+        assert!(account_rows(&app2).is_empty());
+        assert!(app2.selected_account_name().is_none());
+        assert!(!text2.contains("Slot A"));
         assert!(app2
             .keyring_message
             .text()
@@ -1401,6 +1482,8 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         show_app(&app_failed);
         assert!(app_failed.keyring_message.text().contains("failed"));
         assert!(!window_text(&app_failed).contains("private"));
+        assert!(app_failed.account_slots().is_empty());
+        assert!(app_failed.selected_account_name().is_none());
         drop(_window_guard_failed);
 
         let bad_store = FakeStore::new();
@@ -1456,17 +1539,17 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
         );
         assert!(fail_store.account_entry("A").is_none());
         assert!(fail_store.account_entry("B").is_none());
-        assert_eq!(app4.account_slots(), vec!["A", "B"]);
+        assert!(app4.account_slots().is_empty());
+        assert!(account_rows(&app4).is_empty());
+        assert_eq!(app4.selected_account_slot(), "");
+        assert!(app4.account_state_label("A").is_none());
         assert_eq!(app4.token_entry.text().as_str(), "");
         let joined = window_text(&app4);
         assert!(!joined.contains(TOKENS[1].1));
         assert!(!joined.contains("private"));
         assert!(!joined.contains("RuntimeError"));
+        assert!(!joined.contains("Slot A"));
         assert!(app4.feedback_label.text().contains("not saved"));
-        assert_eq!(
-            app4.account_state_label("A").unwrap().text().as_str(),
-            "Empty"
-        );
         fail_store.set_save_failure(None);
         app4.new_name_entry.set_text("Backup");
         app4.token_entry.set_text(TOKENS[1].1);
@@ -1477,6 +1560,7 @@ fn locked_unavailable_invalid_and_save_failures_are_safe_and_recoverable() {
             fail_store.account_entry(&backup_slot).map(|entry| entry.1),
             Some(TOKENS[1].1.to_string())
         );
+        assert_active_account(&app4, &backup_slot, "Backup");
         assert_eq!(
             app4.account_state_label(&backup_slot)
                 .unwrap()
@@ -1586,8 +1670,8 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         app.apply_button.clicked();
         drain_events();
         let _dialog = app.confirm_dialog().expect("confirmation dialog");
-        app.account_radio("B").expect("B radio").set_active(true);
-        drain_events();
+        select_account(&app, "B");
+        assert_active_account(&app, "B", "Slot B");
         _dialog.response(gtk::ResponseType::Ok);
         drain_events();
         assert_eq!(dispatch.call_count(), 1);
@@ -1600,7 +1684,7 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
 }
 
 #[test]
-fn all_and_subset_selection_keep_separate_windows_usernames_and_empty_slot_guard() {
+fn all_and_subset_selection_keep_separate_windows_usernames_and_no_phantom_slot() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
         let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1), (Slot::B, TOKENS[1].1)]);
@@ -1682,8 +1766,8 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_empty_slot_guard
         app.username_entries[&DeviceId::Hexatron].set_text("unused");
         app.username_entries[&DeviceId::Windows].set_text("bob");
         drain_events();
-        app.account_radio("B").expect("B radio").set_active(true);
-        drain_events();
+        select_account(&app, "B");
+        assert_active_account(&app, "B", "Slot B");
         app.apply_button.clicked();
         drain_events();
         let dialog = app.confirm_dialog().expect("dialog");
@@ -1722,28 +1806,30 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_empty_slot_guard
         assert_eq!(dispatch.call_count(), 2);
         drop(_window_guard);
 
-        let empty_dispatch = Arc::new(FakeDispatch::default());
-        let empty_app = make_app(
+        let single_dispatch = Arc::new(FakeDispatch::default());
+        let single_app = make_app(
             FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]),
-            empty_dispatch.clone(),
+            single_dispatch.clone(),
         );
-        let _empty_guard = WindowGuard(empty_app.window.clone());
-        show_app(&empty_app);
-        empty_app
-            .account_radio("B")
-            .expect("B radio")
-            .set_active(true);
-        empty_app.select_all_check.clicked();
+        let _single_guard = WindowGuard(single_app.window.clone());
+        show_app(&single_app);
+        assert_eq!(single_app.account_slots(), vec!["A"]);
+        assert!(account_row_for(&single_app, "B").is_none());
+        assert_active_account(&single_app, "A", "Slot A");
+        single_app.select_all_check.clicked();
         drain_events();
-        assert!(!empty_app.apply_button.is_sensitive());
-        assert!(empty_app
+        assert!(single_app.apply_button.is_sensitive());
+        single_app.select_all_check.clicked();
+        drain_events();
+        assert!(!single_app.apply_button.is_sensitive());
+        assert!(single_app
             .apply_hint
             .text()
-            .contains("Save a token to the selected account first"));
-        empty_app.apply_button.clicked();
+            .contains("Select at least one device."));
+        single_app.apply_button.clicked();
         drain_events();
-        assert!(empty_app.confirm_dialog().is_none());
-        assert_eq!(empty_dispatch.call_count(), 0);
+        assert!(single_app.confirm_dialog().is_none());
+        assert_eq!(single_dispatch.call_count(), 0);
     });
 }
 
@@ -1991,7 +2077,7 @@ fn dispatch_errors_invalid_input_failed_and_no_profiles_are_truthful_and_safe() 
 fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_results() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
-        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1)]);
+        let store = FakeStore::with_values(&[(Slot::A, TOKENS[0].1), (Slot::B, TOKENS[1].1)]);
         let gate = Arc::new(Gate::default());
         let returned = Arc::new(AtomicBool::new(false));
         let dispatch = Arc::new(FakeDispatch::new(make_report(
@@ -2036,8 +2122,8 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         for entry in app.username_entries.values() {
             assert!(!entry.is_sensitive());
         }
-        for radio in app.account_radio_widgets() {
-            assert!(!radio.is_sensitive());
+        for row in account_rows(&app) {
+            assert!(!row.is_sensitive());
         }
         assert!(app
             .result_summary
@@ -2060,7 +2146,7 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         app.rename_button.clicked();
         app.select_all_check.clicked();
         app.device_checks[&DeviceId::MacMini].set_active(true);
-        app.account_radio("B").expect("B radio").set_active(true);
+        select_account(&app, "B");
         app.username_entries[&DeviceId::Windows].set_text("mallory");
         drain_events();
         assert_eq!(dispatch.call_count(), 1);
@@ -2070,7 +2156,7 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         assert!(!app.device_checks[&DeviceId::MacMini].is_active());
         assert!(app.device_checks[&DeviceId::Hexatron].is_active());
         assert!(app.device_checks[&DeviceId::Windows].is_active());
-        assert!(app.account_radio("A").expect("A radio").is_active());
+        assert_active_account(&app, "A", "Slot A");
         assert_eq!(
             app.username_entries[&DeviceId::Windows].text().as_str(),
             "alice"
@@ -2098,6 +2184,7 @@ fn dispatch_runs_on_worker_locks_controls_restores_snapshot_and_ignores_stale_re
         );
         assert!(app.apply_button.is_sensitive());
         assert!(app.device_checks[&DeviceId::Hexatron].is_sensitive());
+        assert!(account_rows(&app).iter().all(|row| row.is_sensitive()));
         assert_ne!(dispatch.calls()[0].thread, std::thread::current().id());
 
         let gate2 = Arc::new(Gate::default());
@@ -2366,8 +2453,8 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         };
         assert_all_homes(TOKENS[0].1);
 
-        app.account_radio("B").expect("B radio").set_active(true);
-        drain_events();
+        select_account(&app, "B");
+        assert_active_account(&app, "B", "Slot B");
         app.apply_button.clicked();
         drain_events();
         let dialog = app.confirm_dialog().expect("dialog");
@@ -2392,7 +2479,7 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_a_to_b_and_sub
         assert_eq!(ssh.lock().unwrap().calls.len(), 10);
         assert_all_homes(TOKENS[1].1);
 
-        app.account_radio("A").expect("A radio").set_active(true);
+        select_account(&app, "A");
         app.select_all_check.clicked();
         drain_events();
         assert!(app.device_checks.values().all(|check| !check.is_active()));
@@ -2810,8 +2897,10 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
         let _window_guard = WindowGuard(app.window.clone());
         show_app(&app);
 
-        assert_eq!(app.account_slots(), vec!["A", "B"]);
-        assert_eq!(app.account_names(), vec!["Slot A", "Slot B"]);
+        assert!(app.account_slots().is_empty());
+        assert!(app.account_names().is_empty());
+        assert!(account_rows(&app).is_empty());
+        assert!(window_text(&app).contains("No saved accounts yet"));
 
         let named = [
             ("Alpha", "sk-fake-alpha"),
@@ -2842,11 +2931,11 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
             assert!(dispatch.calls().is_empty());
         }
         let slots = app.account_slots();
-        assert_eq!(slots.len(), 5);
+        assert_eq!(slots.len(), 3);
         let unique_slots: std::collections::BTreeSet<&str> =
             slots.iter().map(String::as_str).collect();
-        assert_eq!(unique_slots.len(), 5);
-        assert_eq!(&slots[..2], ["A", "B"]);
+        assert_eq!(unique_slots.len(), 3);
+        assert!(slots.iter().all(|slot| slot != "A" && slot != "B"));
         let slot_for = |name: &str| -> String {
             slots
                 .iter()
@@ -2870,11 +2959,11 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
             Some("sk-fake-gamma".to_string())
         );
 
-        let radio = app.account_radio(&alpha_slot).expect("alpha radio");
-        radio.set_active(true);
-        drain_events();
-        assert_eq!(app.selected_account_slot(), alpha_slot);
-        assert_eq!(app.selected_account_name().as_deref(), Some("Alpha"));
+        assert_active_account(&app, &alpha_slot, "Alpha");
+        select_account(&app, &beta_slot);
+        assert_active_account(&app, &beta_slot, "Trabajo ñandú");
+        select_account(&app, &alpha_slot);
+        assert_active_account(&app, &alpha_slot, "Alpha");
         assert!(app
             .apply_button
             .label()
@@ -2927,11 +3016,7 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
             vec![(alpha_slot.clone(), "Alpha Renacida ñ".to_string())]
         );
         assert_eq!(app.rename_entry.text().as_str(), "");
-        assert_eq!(app.selected_account_slot(), alpha_slot);
-        assert_eq!(
-            app.selected_account_name().as_deref(),
-            Some("Alpha Renacida ñ")
-        );
+        assert_active_account(&app, &alpha_slot, "Alpha Renacida ñ");
         assert_eq!(
             store.account_entry(&alpha_slot),
             Some((
@@ -3034,18 +3119,18 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
         show_app(&app2);
         assert_eq!(
             app2.account_names(),
-            vec![
-                "Slot A",
-                "Slot B",
-                "Alpha Renacida ñ",
-                "Trabajo ñandú",
-                "Gamma"
-            ]
+            vec!["Alpha Renacida ñ", "Trabajo ñandú", "Gamma"]
         );
         let reloaded_slots = app2.account_slots();
         assert_eq!(
-            &reloaded_slots[2..],
-            [alpha_slot.clone(), beta_slot.clone(), gamma_slot.clone()]
+            reloaded_slots,
+            vec![alpha_slot.clone(), beta_slot.clone(), gamma_slot.clone()]
+        );
+        assert!(!window_text(&app2).contains("Slot A"));
+        assert!(!window_text(&app2).contains("Slot B"));
+        assert_eq!(
+            app2.selected_account_name().as_deref(),
+            Some("Alpha Renacida ñ")
         );
         let joined2 = window_text(&app2);
         for secret in [
@@ -3056,12 +3141,8 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
         ] {
             assert!(!joined2.contains(secret), "leaked {secret} after restart");
         }
-        app2.account_radio(&gamma_slot)
-            .expect("gamma radio after restart")
-            .set_active(true);
-        drain_events();
-        assert_eq!(app2.selected_account_slot(), gamma_slot);
-        assert_eq!(app2.selected_account_name().as_deref(), Some("Gamma"));
+        select_account(&app2, &gamma_slot);
+        assert_active_account(&app2, &gamma_slot, "Gamma");
         app2.device_checks[&DeviceId::Hexatron].set_active(true);
         drain_events();
         app2.apply_button.clicked();
@@ -3079,6 +3160,226 @@ fn named_accounts_add_rename_update_persist_reselect_and_show_name_without_dispa
             store.account_entry(&gamma_slot).map(|entry| entry.1),
             Some("sk-fake-gamma".to_string())
         );
+    });
+}
+
+#[test]
+fn empty_real_store_shows_prompt_without_phantom_accounts_and_add_selects_first() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        assert!(app.account_slots().is_empty());
+        assert!(app.account_names().is_empty());
+        assert!(account_rows(&app).is_empty());
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert_eq!(app.apply_button.label().as_deref(), Some("Apply…"));
+        let text = window_text(&app);
+        assert!(text.contains("No saved accounts yet"));
+        assert!(text.contains("Add account"));
+        assert!(!text.contains("Slot A"));
+        assert!(!text.contains("Slot B"));
+        assert!(text.contains("Active for Apply: none"));
+        assert!(app.add_button.is_sensitive());
+        assert!(app.new_name_entry.is_sensitive());
+        assert!(app.token_entry.is_sensitive());
+        assert!(!app.rename_button.is_sensitive());
+        assert!(!app.update_button.is_sensitive());
+        assert!(!app.apply_button.is_sensitive());
+
+        app.select_all_check.clicked();
+        drain_events();
+        assert!(!app.apply_button.is_sensitive());
+        assert!(app
+            .apply_hint
+            .text()
+            .contains("Add an account and save a token first."));
+        app.apply_button.clicked();
+        drain_events();
+        assert!(app.confirm_dialog().is_none());
+        assert!(dispatch.calls().is_empty());
+
+        app.new_name_entry.set_text("First");
+        app.token_entry.set_text("sk-fake-first");
+        app.add_button.clicked();
+        drain_events();
+        let first_slot = app.selected_account_slot();
+        assert!(!first_slot.is_empty());
+        assert_eq!(app.account_names(), vec!["First"]);
+        assert_active_account(&app, &first_slot, "First");
+        assert_eq!(
+            backend.label_of(SECRET_SCHEMA_NAME, &first_slot).as_deref(),
+            Some("First")
+        );
+        assert!(app.apply_button.is_sensitive());
+        assert!(dispatch.calls().is_empty());
+    });
+}
+
+#[test]
+fn native_account_list_selects_third_then_another_by_keyboard_and_click_with_confirm_name() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::new();
+        store.insert_account("u-1", "Alpha", "sk-fake-alpha");
+        store.insert_account("u-2", "Bravo", "sk-fake-bravo");
+        store.insert_account("u-3", "Charlie", "sk-fake-charlie");
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Updated,
+            vec![updated_device(DeviceId::Hexatron)],
+        )));
+        let app = make_app(store.clone(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        pump_until(
+            || {
+                app.window.is_realized()
+                    && app.account_list.is_realized()
+                    && app.account_list.allocation().height() > 0
+            },
+            "account list realized",
+        );
+
+        assert_eq!(app.account_slots(), vec!["u-1", "u-2", "u-3"]);
+        assert_eq!(app.account_names(), vec!["Alpha", "Bravo", "Charlie"]);
+        assert!(!window_text(&app).contains("Slot A"));
+        assert!(!window_text(&app).contains("Slot B"));
+        let list = account_list_widget(&app);
+        assert_eq!(list.selection_mode(), gtk::SelectionMode::Single);
+        assert!(list.activates_on_single_click());
+        assert_eq!(account_rows(&app).len(), 3);
+        assert_active_account(&app, "u-1", "Alpha");
+
+        list.grab_focus();
+        drain_events();
+        assert_eq!(
+            app.window
+                .focused_widget()
+                .map(|widget| widget.clone().upcast::<gtk::Widget>()),
+            Some(list.clone().upcast::<gtk::Widget>())
+        );
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        assert_active_account(&app, "u-2", "Bravo");
+        send_key(&app, gtk::gdk::keys::constants::Down);
+        assert_active_account(&app, "u-3", "Charlie");
+        send_key(&app, gtk::gdk::keys::constants::Home);
+        assert_active_account(&app, "u-1", "Alpha");
+        send_key(&app, gtk::gdk::keys::constants::End);
+        assert_active_account(&app, "u-3", "Charlie");
+        assert!(app
+            .apply_button
+            .label()
+            .unwrap_or_default()
+            .contains("Charlie"));
+
+        select_account(&app, "u-2");
+        assert_active_account(&app, "u-2", "Bravo");
+        for (row, name) in account_rows(&app).iter().zip(["Alpha", "Bravo", "Charlie"]) {
+            let labels = row_labels(row);
+            let active = labels
+                .iter()
+                .filter(|label| label.as_str() == "Active")
+                .count();
+            assert_eq!(active, usize::from(name == "Bravo"), "row {name}");
+        }
+        assert!(app
+            .apply_button
+            .label()
+            .unwrap_or_default()
+            .contains("Bravo"));
+        assert_eq!(store.total_write_attempts(), 0);
+        assert!(dispatch.calls().is_empty());
+
+        app.device_checks[&DeviceId::Hexatron].set_active(true);
+        drain_events();
+        assert!(app.apply_hint.text().contains("Ready to apply \"Bravo\""));
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Bravo"));
+        assert!(!joined.contains("Charlie"));
+        assert!(!joined.contains("sk-fake"));
+        dialog.response(gtk::ResponseType::Cancel);
+        drain_events();
+        assert_eq!(dispatch.call_count(), 0);
+        assert!(app
+            .feedback_label
+            .text()
+            .to_lowercase()
+            .contains("cancelled"));
+        assert!(app.confirm_dialog().is_none());
+        assert_eq!(app.selected_account_slot(), "u-2");
+    });
+}
+
+#[test]
+fn selection_survives_add_rename_and_reload_by_stable_slot_without_phantom() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let backend = FakeBackend::new();
+        backend.insert_entry(SECRET_SCHEMA_NAME, "A", "Work", TOKENS[0].1);
+        backend.insert_entry(SECRET_SCHEMA_NAME, "B", "Backup", TOKENS[1].1);
+        backend.insert_entry(SECRET_SCHEMA_NAME, "u-9", "Gamma", "sk-fake-gamma");
+        let store = SecretServiceStore::with_backend(backend.clone());
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = SwitcherApp::with_store_and_dispatch(Box::new(store), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        assert_eq!(app.account_slots(), vec!["A", "B", "u-9"]);
+        assert_active_account(&app, "A", "Work");
+        select_account(&app, "u-9");
+        assert_active_account(&app, "u-9", "Gamma");
+
+        app.new_name_entry.set_text("Delta");
+        app.token_entry.set_text("sk-fake-delta");
+        app.add_button.clicked();
+        drain_events();
+        let delta_slot = app
+            .account_slots()
+            .into_iter()
+            .find(|slot| app.account_name_for(slot).as_deref() == Some("Delta"))
+            .expect("delta slot");
+        assert_ne!(delta_slot, "u-9");
+        assert_active_account(&app, "u-9", "Gamma");
+
+        app.rename_entry.set_text("Gamma Renamed");
+        app.rename_button.clicked();
+        drain_events();
+        assert_active_account(&app, "u-9", "Gamma Renamed");
+
+        let mut external = SecretServiceStore::with_backend(backend.clone());
+        external.rename_account("u-9", "Gamma External").unwrap();
+        backend.set_find_error(Some(KeyringError::Locked));
+        app.retry_button.clicked();
+        drain_events();
+        assert!(app.account_slots().is_empty());
+        assert!(account_rows(&app).is_empty());
+        assert_eq!(app.selected_account_slot(), "");
+        assert_eq!(app.selected_account_name(), None);
+        assert_eq!(app.apply_button.label().as_deref(), Some("Apply…"));
+        assert!(app.keyring_message.text().contains("locked"));
+        assert!(!window_text(&app).contains("Slot A"));
+        assert!(!window_text(&app).contains("Gamma"));
+
+        backend.set_find_error(None);
+        app.retry_button.clicked();
+        drain_events();
+        assert_eq!(app.account_slots().len(), 4);
+        assert_active_account(&app, "u-9", "Gamma External");
+        assert_eq!(dispatch.call_count(), 0);
+        assert_eq!(backend.secret("A").as_deref(), Some(TOKENS[0].1));
+        assert_eq!(backend.secret("B").as_deref(), Some(TOKENS[1].1));
+        assert_eq!(backend.secret("u-9").as_deref(), Some("sk-fake-gamma"));
     });
 }
 
@@ -3144,6 +3445,7 @@ fn legacy_ab_entries_keep_slots_default_names_and_label_only_rename_with_real_st
         );
         assert_eq!(app.account_slots(), vec!["A", "B"]);
         assert_eq!(app.account_names(), vec!["Trabajo", "Slot B"]);
+        assert_active_account(&app, "A", "Trabajo");
         assert!(app
             .apply_button
             .label()
@@ -3225,23 +3527,25 @@ fn many_named_accounts_and_long_names_scroll_with_fixed_footer() {
             "many accounts layout",
         );
         assert_eq!(app.window.size(), (1040, 700));
-        assert_eq!(app.account_slots().len(), 14);
+        assert_eq!(app.account_slots().len(), 12);
         let names = app.account_names();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 12);
+        assert!(!names
+            .iter()
+            .any(|name| name == "Slot A" || name == "Slot B"));
         for index in 0..12 {
             assert!(names
                 .iter()
                 .any(|name| name.starts_with(&format!("Cuenta {index:02} —"))));
         }
         let long_slot = "account-11";
-        let radio = app.account_radio(long_slot).expect("long-name radio");
-        let accessible = radio.accessible().expect("accessible");
+        let row = account_row_for(&app, long_slot).expect("long-name row");
+        let accessible = row.accessible().expect("accessible");
         assert!(accessible
             .name()
             .unwrap_or_default()
             .contains("Cuenta 11 —"));
-        let scroller =
-            scroll_ancestor(radio.upcast_ref::<gtk::Widget>()).expect("account scroller");
+        let scroller = scroll_ancestor(row.upcast_ref::<gtk::Widget>()).expect("account scroller");
         assert_eq!(
             scroller.policy(),
             (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic)
@@ -3250,11 +3554,29 @@ fn many_named_accounts_and_long_names_scroll_with_fixed_footer() {
             scroller.vadjustment().upper() > scroller.vadjustment().page_size(),
             "many accounts should scroll instead of expanding unbounded"
         );
+        select_account(&app, long_slot);
+        assert_active_account(&app, long_slot, &names[11]);
         let name_label = app
             .account_name_label(long_slot)
             .expect("account name label");
         assert!(name_label.is_line_wrap());
-        assert!(name_label.text().to_string().contains("detalle"));
+        let full_name = name_label.text().to_string();
+        assert!(full_name.contains("detalle"));
+        scroller
+            .vadjustment()
+            .set_value(scroller.vadjustment().upper());
+        drain_events();
+        assert!(window_text(&app).contains(&format!("Active for Apply: \"{full_name}\"")));
+        let selected = account_list_widget(&app)
+            .selected_row()
+            .expect("selected row");
+        assert_eq!(
+            row_labels(&selected)
+                .iter()
+                .filter(|label| label.as_str() == "Active")
+                .count(),
+            1
+        );
         assert!(scroll_ancestor(app.apply_button.upcast_ref::<gtk::Widget>()).is_none());
         let content = app.window.child().expect("content child");
         let visible_height = content.allocation().height();
