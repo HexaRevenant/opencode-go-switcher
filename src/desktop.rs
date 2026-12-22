@@ -607,6 +607,15 @@ fn build_widgets() -> Widgets {
             update_results_height(grid, &scroller, allocation.width());
         }
     });
+    let changed_grid_weak = results_grid.downgrade();
+    let changed_scroller_weak = results_scroller.downgrade();
+    scroller.vadjustment().connect_changed(move |_| {
+        if let (Some(grid), Some(results_scroller)) =
+            (changed_grid_weak.upgrade(), changed_scroller_weak.upgrade())
+        {
+            update_results_height(&grid, &results_scroller, grid.allocation().width());
+        }
+    });
     results_box.pack_start(&results_scroller, false, false, 0);
     let result_restart = label("");
     results_box.pack_start(&result_restart, false, false, 0);
@@ -942,11 +951,33 @@ fn sync_keyring_visibility_from_state(shared: &Rc<RefCell<State>>, widgets: &Wid
     apply_keyring_visibility(widgets, error);
 }
 
+fn content_viewport_height(scroller: &gtk::ScrolledWindow) -> Option<f64> {
+    let mut parent = scroller.parent();
+    while let Some(current) = parent {
+        if current.is::<gtk::Window>() {
+            break;
+        }
+        if let Some(outer) = current.downcast_ref::<gtk::ScrolledWindow>() {
+            return Some(outer.vadjustment().page_size());
+        }
+        parent = current.parent();
+    }
+    None
+}
+
 fn update_results_height(grid: &gtk::Grid, scroller: &gtk::ScrolledWindow, width: i32) {
-    let height = if grid.children().is_empty() {
+    let natural = if grid.children().is_empty() {
         -1
     } else {
         grid.preferred_height_for_width(width.max(1)).1
+    };
+    let height = if natural < 0 {
+        -1
+    } else {
+        content_viewport_height(scroller)
+            .filter(|page| page.is_finite() && *page >= 1.0)
+            .map(|page| natural.min(page.floor() as i32))
+            .unwrap_or(natural)
     };
     let minimum = scroller.min_content_height();
     if minimum == height && scroller.max_content_height() == height {

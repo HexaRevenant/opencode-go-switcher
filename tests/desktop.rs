@@ -2841,6 +2841,268 @@ fn six_device_results_use_available_height_without_clipping_and_collapse_when_cl
 }
 
 #[test]
+fn constrained_outer_height_enables_inner_results_scroll_and_restores_when_it_fits() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::with_accounts(&[("u-1", "Alpha", TOKENS[0].1)]);
+        let updated = client(Status::Updated, Reason::Updated);
+        let failed = client(Status::Failed, Reason::InvalidServiceRegistration);
+        let devices: Vec<DeviceResult> = ALL_IDS
+            .iter()
+            .map(|id| {
+                let clients = Clients {
+                    pi: updated.clone(),
+                    gentle_shell: updated.clone(),
+                    hermes: failed.clone(),
+                    token_bar: failed.clone(),
+                    opencode: failed.clone(),
+                    rune: failed.clone(),
+                };
+                device_result(
+                    *id,
+                    FleetResult::Partial,
+                    DeviceReason::ClientFailed,
+                    if *id == DeviceId::Legion {
+                        Transport::Local
+                    } else {
+                        Transport::Ssh
+                    },
+                    clients,
+                )
+            })
+            .collect();
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Partial,
+            devices,
+        )));
+        let app = make_app(store, dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        app.window.set_default_size(1800, 1000);
+        show_app(&app);
+        select_account(&app, "u-1");
+        app.select_all_check.clicked();
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        app.confirm_dialog()
+            .expect("confirmation")
+            .response(gtk::ResponseType::Ok);
+        pump_until(
+            || {
+                !app.running()
+                    && app.result_summary.text().contains("Partial")
+                    && app.results_grid.children().len() == 56
+            },
+            "six-device partial results",
+        );
+        assert_eq!(dispatch.call_count(), 1);
+
+        let results_scroller = scroll_ancestor(app.results_grid.upcast_ref::<gtk::Widget>())
+            .expect("results scroller");
+        let results_viewport = app.results_grid.parent().expect("results viewport");
+        let main_scroller =
+            scroll_ancestor(app.device_checks[&DeviceId::Unnamed].upcast_ref::<gtk::Widget>())
+                .expect("main outer scroller");
+        let required_height = || {
+            app.results_grid
+                .preferred_height_for_width(app.results_grid.allocation().width())
+                .1
+        };
+        pump_until(
+            || {
+                let viewport_width = results_viewport.allocation().width();
+                let grid_width = app.results_grid.allocation().width();
+                let needed = required_height();
+                let scroller_height = results_scroller.allocation().height();
+                let vadj = results_scroller.vadjustment();
+                viewport_width > 0
+                    && grid_width == viewport_width.max(760)
+                    && app
+                        .results_grid
+                        .child_at(0, 6)
+                        .is_some_and(|cell| cell.allocation().height() > 1)
+                    && scroller_height >= needed
+                    && scroller_height <= needed + 24
+                    && vadj.upper() <= vadj.page_size() + 1.0
+            },
+            "initial wide layout",
+        );
+        drain_events();
+        assert_eq!(app.window.size(), (1800, 1000));
+        let initial_table_height = required_height();
+        let initial_page = main_scroller.vadjustment().page_size();
+        assert!(
+            initial_page >= initial_table_height as f64,
+            "initial outer page {initial_page} must fit table height {initial_table_height}"
+        );
+        let shrink = (initial_page - initial_table_height as f64).floor() as i32 + 40;
+        let mut constrained_height = (1000 - shrink).max(220);
+        for _ in 0..20 {
+            app.window.resize(1800, constrained_height);
+            pump_until(
+                || app.window.size() == (1800, constrained_height),
+                "constrained window size",
+            );
+            drain_events();
+            if main_scroller.vadjustment().page_size() < required_height() as f64 {
+                break;
+            }
+            constrained_height = (constrained_height - 20).max(160);
+        }
+        let constrained_table_height = required_height();
+        let outer_page = main_scroller.vadjustment().page_size();
+        assert!(
+            outer_page < constrained_table_height as f64,
+            "outer page {outer_page} must be shorter than table height {constrained_table_height} at constrained height {constrained_height}"
+        );
+        assert_eq!(app.window.size(), (1800, constrained_height));
+
+        let inner = results_scroller.vadjustment();
+        let scroller_height = results_scroller.allocation().height();
+        assert!(
+            scroller_height < constrained_table_height,
+            "constrained results scroller height {scroller_height} must shrink below full table height {constrained_table_height}; outer page {outer_page}"
+        );
+        assert!(
+            scroller_height <= outer_page.ceil() as i32 + 2,
+            "constrained results scroller height {scroller_height} must not exceed outer page {outer_page}; table height {constrained_table_height}"
+        );
+        assert!(
+            inner.upper() > inner.page_size() + 1.0,
+            "constrained results must scroll inside the visible page: outer page {outer_page}, table height {constrained_table_height}, scroller height {scroller_height}, inner upper {} page {}",
+            inner.upper(),
+            inner.page_size()
+        );
+
+        let content = app.window.child().expect("window content");
+        assert!(
+            scroll_ancestor(app.apply_button.upcast_ref::<gtk::Widget>()).is_none()
+                && scroll_ancestor(app.apply_hint.upcast_ref::<gtk::Widget>()).is_none(),
+            "footer must stay outside the scrolled content"
+        );
+        assert!(app.apply_button.is_visible());
+        let apply_allocation = app.apply_button.allocation();
+        assert!(apply_allocation.width() > 0 && apply_allocation.height() > 0);
+        let (apply_x, apply_y) = app
+            .apply_button
+            .translate_coordinates(&content, 0, 0)
+            .expect("footer coordinates");
+        assert!(
+            apply_x >= 0
+                && apply_y >= 0
+                && apply_x + apply_allocation.width() <= content.allocation().width()
+                && apply_y + apply_allocation.height() <= content.allocation().height(),
+            "footer must stay visible at constrained height {constrained_height}: apply at ({apply_x},{apply_y}) size {:?}, content {:?}",
+            apply_allocation,
+            content.allocation()
+        );
+        let (_, main_y) = main_scroller
+            .translate_coordinates(&content, 0, 0)
+            .expect("main scroller coordinates");
+        assert!(
+            main_y + main_scroller.allocation().height() <= apply_y,
+            "main visible page bottom {} must stay above the footer top {apply_y}",
+            main_y + main_scroller.allocation().height()
+        );
+
+        let max_scroll = (inner.upper() - inner.page_size()).max(0.0);
+        for row in 1..=6 {
+            let mut row_top = i32::MAX;
+            let mut row_bottom = i32::MIN;
+            for column in 0..8 {
+                let cell = app
+                    .results_grid
+                    .child_at(column, row)
+                    .unwrap_or_else(|| panic!("missing cell at row {row} column {column}"));
+                let (_, y) = cell
+                    .translate_coordinates(&app.results_grid, 0, 0)
+                    .expect("cell coordinates in grid");
+                row_top = row_top.min(y);
+                row_bottom = row_bottom.max(y + cell.allocation().height());
+            }
+            let desired = (row_top as f64 - 2.0).clamp(inner.lower(), max_scroll);
+            inner.set_value(desired);
+            pump_until(
+                || (inner.value() - desired).abs() <= 1.0,
+                "results scroll position",
+            );
+            let viewport_height = results_viewport.allocation().height();
+            assert!(viewport_height > 0);
+            for column in 0..8 {
+                let cell = app.results_grid.child_at(column, row).expect("result cell");
+                let (_, y) = cell
+                    .translate_coordinates(&results_viewport, 0, 0)
+                    .expect("scrolled cell coordinates");
+                let bottom = y + cell.allocation().height();
+                assert!(
+                    y >= -1 && bottom <= viewport_height + 1,
+                    "row {row} column {column} not fully reachable by inner scrolling at value {}: cell {y}..{bottom}, viewport {viewport_height}, row span {row_top}..{row_bottom}, max scroll {max_scroll}",
+                    inner.value()
+                );
+            }
+        }
+        assert_eq!(dispatch.call_count(), 1);
+
+        let constrained_page = main_scroller.vadjustment().page_size();
+        let grow_by = (constrained_table_height as f64 - constrained_page).ceil() as i32 + 4;
+        let restore_height = constrained_height + grow_by;
+        app.window.resize(1800, restore_height);
+        pump_until(
+            || app.window.size() == (1800, restore_height),
+            "restored window size",
+        );
+        pump_until(
+            || main_scroller.vadjustment().page_size() >= required_height() as f64,
+            "restored outer page fits table",
+        );
+        let restored = pump_for(
+            || {
+                let needed = required_height();
+                let height = results_scroller.allocation().height();
+                let vadj = results_scroller.vadjustment();
+                height >= needed && height <= needed + 24 && vadj.upper() <= vadj.page_size() + 1.0
+            },
+            Duration::from_secs(2),
+        );
+        let restored_needed = required_height();
+        let restored_height = results_scroller.allocation().height();
+        let restored_adj = results_scroller.vadjustment();
+        assert!(
+            restored,
+            "results must restore natural height when outer page fits at window height {restore_height}: outer page {}, table height {restored_needed}, scroller height {restored_height}, inner upper {} page {}",
+            main_scroller.vadjustment().page_size(),
+            restored_adj.upper(),
+            restored_adj.page_size()
+        );
+        results_scroller.vadjustment().set_value(0.0);
+        pump_until(
+            || results_scroller.vadjustment().value() <= 1.0,
+            "restored scroll top",
+        );
+        let restored_viewport_height = results_viewport.allocation().height();
+        for row in 1..=6 {
+            for column in [0, 7] {
+                let cell = app
+                    .results_grid
+                    .child_at(column, row)
+                    .expect("restored result cell");
+                let (_, y) = cell
+                    .translate_coordinates(&results_viewport, 0, 0)
+                    .expect("restored cell coordinates");
+                let bottom = y + cell.allocation().height();
+                assert!(
+                    y >= -1 && bottom <= restored_viewport_height + 1,
+                    "restored row {row} column {column} must be fully visible without inner scrolling: cell {y}..{bottom}, viewport {restored_viewport_height}"
+                );
+            }
+        }
+        assert_eq!(dispatch.call_count(), 1);
+        assert!(app.result_summary.text().contains("Partial"));
+        assert_eq!(app.results_grid.children().len(), 56);
+    });
+}
+
+#[test]
 fn dispatch_errors_invalid_input_failed_and_no_profiles_are_truthful_and_safe() {
     let (_tmp, _guard) = isolate_env();
     run_gtk(|| {
