@@ -3,10 +3,10 @@
 `src/fleet.rs` is the closed six-device inventory and dispatch core for the
 GTK controller. It validates the whole request, label/address/platform data,
 selection, and per-host SSH usernames before any side effect, then updates the
-five clients (Pi, Gentle Shell, Hermes, Token Bar, OpenCode) either in-process
-with the Rust receiver on a local Legion or through strict noninteractive
-OpenSSH to remote devices. The reference `fleet.py` and its tests remain the
-behavior reference; the controller never runs Python locally.
+six clients (Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune) either
+in-process with the Rust receiver on a local Legion or through strict
+noninteractive OpenSSH to remote devices. The reference `fleet.py` and its
+tests remain the behavior reference; the controller never runs Python locally.
 
 ## Quick path
 
@@ -25,7 +25,7 @@ let report = dispatch(
     Some(&usernames),
 );
 if report.result == FleetResult::Updated {
-    // All five clients updated on every selected device.
+    // All six clients updated on every selected device.
 }
 ```
 
@@ -64,7 +64,7 @@ destination, alias, or fallback anywhere and is rejected like any unknown host.
 | `dispatch_with(token, &[S], Option<&Usernames>, &DispatchOptions, &mut dyn SshTransport) -> FleetReport` | Same behavior with explicit `local_home`/`local_addresses` and an injectable transport for tests/embedding. |
 | `SshTransport::run(&mut self, &SshCall) -> Result<SshOutput, TransportFailure>` | Transport seam; `SshCall` exposes `address()`, `username()`, `platform()`, `remote_command()`, `payload()` without Debug token output. |
 | `SystemSsh::new(Duration)` / `Default` | Strict OpenSSH runner; default timeout 45 s (`SSH_TIMEOUT_SECONDS`). |
-| `FleetReport`, `DeviceResult`, `FleetResult`, `DeviceReason`, `Transport`, `Clients` | Compact typed requests/results; `DeviceResult.clients` is the receiver's typed `Clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`), each a `ClientReport { status, reason }`. |
+| `FleetReport`, `DeviceResult`, `FleetResult`, `DeviceReason`, `Transport`, `Clients` | Compact typed requests/results; `DeviceResult.clients` is the receiver's typed `Clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`, `rune`), each a `ClientReport { status, reason }`. |
 
 `InvalidInput` carries only fixed reason codes `invalid_token`,
 `invalid_selection`, and `invalid_username`; `dispatch`/`dispatch_with` return
@@ -73,35 +73,35 @@ an `invalid_input` report with `devices: []` instead of raising.
 ## Report contract
 
 ```json
-{"schema":"opencode-go-switcher.fleet.v2","ok":false,"result":"partial","exit_code":4,
+{"schema":"opencode-go-switcher.fleet.v3","ok":false,"result":"partial","exit_code":4,
  "devices":[{"id":"hexatron","label":"Hexatron","address":"192.168.1.31",
    "transport":"ssh","ok":false,"result":"partial","reason":"client_skipped",
    "clients":{"pi":{"status":"updated","reason":"updated"},
      "gentle_shell":{"status":"skipped","reason":"profile_missing"},
      "hermes":{"status":"updated","reason":"updated"},
      "token_bar":{"status":"updated","reason":"updated"},
-     "opencode":{"status":"skipped","reason":"profile_missing"}}}]}
+     "opencode":{"status":"updated","reason":"updated"},
+     "rune":{"status":"skipped","reason":"profile_missing"}}}]}
 ```
 
 | Top-level `result` | Exit | Meaning |
 |--------------------|------|---------|
-| `updated` | 0 | Every selected device has `updated` for Pi, Gentle Shell, Hermes, Token Bar, and OpenCode. |
-| `partial` | 4 | Some client/device updated, but at least one was skipped, failed, or unreachable. |
-| `no_profiles` | 3 | Every selected device had no existing supported profiles. |
+| `updated` | 0 | Every selected device has `updated` for Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune. |
+| `partial` | 4 | Some client/device updated, but at least one was skipped, failed, or unreachable (including five of six clients). |
+| `no_profiles` | 3 | Every selected device had no existing supported profiles (Rune missing registration alone is skipped, not a hard failure). |
 | `failed` | 1 | Nothing updated (transport, reply validation, or remote failure). |
 | `invalid_input` | 2 | Bad token, selection, or username; no side effects and `devices: []`. |
 
 Per-device `result` is `updated`, `partial`, `failed`, or `no_profiles`;
 `reason` is a fixed code: `updated`, `client_skipped`, `client_failed`,
 `no_profiles`, `ssh_failed`, `timeout`, `invalid_response`, or `local_failed`.
-Transport/local failures report all five clients as
+Transport/local failures report all six clients as
 `{status: "skipped", reason: "not_attempted"}`. A device is complete only when
-all five clients are `status: "updated"` (including Gentle Shell
+all six clients are `status: "updated"` (including Gentle Shell
 `shared_with_pi`); a receiver report with a skipped or failed client (for
-example a missing profile that the receiver itself reports as skipped-only
-`updated`) is downgraded to `partial`/`no_profiles` at the fleet layer, never
-full success. One failed device does not stop the others and every per-device
-result is returned.
+example a missing profile or missing Rune registration) is downgraded to
+`partial`/`no_profiles` at the fleet layer, never full success. One failed
+device does not stop the others and every per-device result is returned.
 
 ## Dispatch safety
 
@@ -130,12 +130,14 @@ result is returned.
   their own fixed address, per-host username, and OpenSSH host-key check; no
   preflight, host-key alias, fallback address, or retry is used.
 - **Sanitized typed replies.** Remote stdout must be one strict JSON receiver
-  report (`opencode-go-switcher.receiver.v2`) within 64 KiB, parsed into typed
+  report (`opencode-go-switcher.receiver.v3`) within 64 KiB, parsed into typed
   `receiver::Report` with `deny_unknown_fields` and checked with
   `Report::is_consistent()` plus the subprocess exit code (255 is
-  `ssh_failed`). Stale v1 schema, missing/extra clients, invalid JSON,
-  unknown/spoofed fields or enums, inconsistent results, and exit mismatches
-  become `invalid_response` with no token, path, or raw output leakage.
+  `ssh_failed`). Receiver v2 schemas, stale v1 schemas, missing/extra clients,
+  unknown/raw/inconsistent reasons or states, and exit mismatches become
+  `invalid_response` with no token, path, or raw output leakage. The five
+  legacy client fields reject Rune-only reasons; the `rune` field accepts
+  only the Rune adapter's fixed reasons.
 - **Local Legion.** `legion` is applied in-process with `receiver::apply` and
   typed `Report::is_consistent()` only when `.149` is local: an explicit
   `local_addresses` list contains it, or, when omitted, a local bind check on
@@ -165,6 +167,13 @@ result is returned.
   (`%USERPROFILE%\.config\token-bar`), and OpenCode
   (`%USERPROFILE%\.local\share\opencode`) are required for updates; missing
   profiles are skipped and reported, so they cannot produce full success.
+- **Rune service.** Rune requires its registered, authenticated default local
+  service (the `opencode-go` integration) under the target user's state
+  directory. Missing registration is reported as `skipped`/`profile_missing`
+  (not a hard failure) and the UI hints to open Rune; the service must be
+  started/registered by Rune. Existing credentials remain under Rune's
+  control; the fleet never edits Rune SQLite files or lists secrets, and a
+  successful Rune status is not live subscription/provider validation.
 
 ## Verification
 
@@ -174,6 +183,7 @@ touch real profiles, host keys, network, or credentials:
 
 ```sh
 cargo test --locked --offline --no-default-features --test fleet
+cargo test --locked --offline --no-default-features --test rune
 cargo test --locked --offline --no-default-features
 cargo fmt --check
 ```
@@ -183,7 +193,8 @@ Checklist:
 - [ ] `list_devices()` exposes exactly `.31`, `.42`, `.17`, `.149`, `.77`, `.97`
   with no `.60` destination or fallback.
 - [ ] Invalid token/selection/username returns `invalid_input` with no effects.
-- [ ] All five clients are `updated` on every selected device for a full
-  success; partial/skipped/failed outcomes are never reported complete.
+- [ ] All six clients are `updated` on every selected device for a full
+  success; five of six or any partial/skipped/failed outcome is never reported
+  complete.
 - [ ] Remote dispatch uses strict OpenSSH, stdin-only embedded receiver, bounded
   stdout, timeout/reap, no token leaks, and one attempt per selected device.

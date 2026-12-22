@@ -6,11 +6,12 @@ invokes Python. The stdlib-only Python 3 `receiver.py` is the remote payload
 sent over SSH stdin and the conformance reference for the same protocol.
 
 Both update the stored OpenCode Go credential on one device for the existing
-Pi, Gentle Shell, Hermes, Token Bar, and OpenCode profiles under a supplied
-home and emit the same fixed JSON report, exit codes, and per-client reasons.
-The Rust implementation is scoped to POSIX local updates; remote targets keep
-using `receiver.py` on their own Python runtime (including the Windows
-`USERPROFILE` home).
+Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune clients under a
+supplied home and emit the same fixed JSON report, exit codes, and per-client
+reasons. The Rust implementation is scoped to POSIX local updates; remote
+targets keep using `receiver.py` on their own Python runtime (including the
+Windows `USERPROFILE` home). Rune updates go through the registered,
+authenticated default local Rune service under the same home state policy.
 
 ## Quick path (remote payload / reference CLI)
 
@@ -25,25 +26,25 @@ environment variables, and never prints the token. It emits one fixed JSON line
 on stdout and nothing on stderr.
 
 ```json
-{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"skipped","reason":"profile_missing"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"skipped","reason":"profile_missing"}}}
+{"schema":"opencode-go-switcher.receiver.v3","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"skipped","reason":"profile_missing"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"updated","reason":"updated"},"rune":{"status":"skipped","reason":"profile_missing"}}}
 ```
 
 | Exit | `result` | Meaning |
 |------|----------|---------|
-| `0` | `updated` | At least one existing profile was updated, no profile failed. Missing profiles are reported as skipped by the receiver; full fleet success still requires all five clients updated. |
-| `1` | `failed` | No profile was updated and at least one existing profile failed validation or writing. |
-| `2` | `invalid_input` | Bad token input or any argv was supplied; nothing was attempted. |
+| `0` | `updated` | At least one existing client updated, no client failed. Missing profiles/registration are reported as skipped by the receiver; full device/fleet success still requires all six clients updated. |
+| `1` | `failed` | No client was updated and at least one existing profile/service update failed validation or writing. |
+| `2` | `invalid_input` | Bad token input or any argv was supplied; nothing was attempted (all six clients `skipped`/`not_attempted`). |
 | `3` | `no_profiles` | No supported existing profiles were found; nothing was written. |
-| `4` | `partial` | At least one profile was updated and at least one failed; failed profiles were left untouched. |
+| `4` | `partial` | At least one client was updated and at least one failed; failed clients were left untouched. |
 
 Per-client `status` is `updated`, `skipped`, or `failed`; `reason` is a fixed
 code such as `updated`, `shared_with_pi`, `profile_missing`,
 `linked_to_missing_pi`, `shared_profile_failed`, `corrupt_json`, `corrupt_env`,
 `ambiguous_env_key`, `symlink_refused`, `unsupported_custom_home`,
-`config_invalid`, `not_regular_file`, `file_too_large`, `not_attempted`, or
-`internal_error`. Malformed or incompatible Token Bar/OpenCode JSON is
-reported as `corrupt_json` and left untouched. The JSON never contains paths,
-tokens, exception text, or unbounded input.
+`config_invalid`, `not_regular_file`, `file_too_large`, `not_attempted`,
+`internal_error`, or the Rune adapter reasons below. Malformed or incompatible
+Token Bar/OpenCode JSON is reported as `corrupt_json` and left untouched. The
+JSON never contains paths, tokens, exception text, or unbounded input.
 
 ## Rust local receiver
 
@@ -55,17 +56,18 @@ use opencode_go_switcher::receiver::{apply, valid_token, Report, ReportResult};
 
 let report: Report = apply(home, token);
 if report.is_consistent() && report.result == ReportResult::Updated {
-    // receiver updated at least one existing profile (all five for full success)
+    // receiver updated at least one existing client (all six for full success)
 }
 ```
 
 | API | Contract |
 |-----|----------|
-| `apply(home: &Path, token: &str) -> Report` | Validates `token` and updates existing Pi, Gentle Shell, Hermes, Token Bar, and OpenCode profiles under `home`. Returns the fixed typed report; rejected input and per-client failures never raise and never echo tokens, paths, or raw error text. |
+| `apply(home: &Path, token: &str) -> Report` | Validates `token` once, updates existing Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune clients under `home`, and returns the fixed typed report. Rejected input and per-client failures never raise and never echo tokens, paths, or raw error text. Rune is updated once in the valid path via its registered authenticated service; a synthetic home keeps Rune state isolated, while the process home honors an absolute `XDG_STATE_HOME` and refuses unsupported overrides. |
+| `apply_rune(home: &Path, token: &str) -> ClientReport` | Native Rune adapter for the registered authenticated default local Rune service (no subprocesses, environment secrets, or loopback fallback). Returns `skipped`/`profile_missing` when no registration exists or a fixed failure reason; a process-home call honors `XDG_STATE_HOME`. |
 | `valid_token(token: &str) -> bool` | Exact ASCII token format: 1–512 bytes from `A-Z a-z 0-9 . _ ~ + / : @ = -`. |
-| `Report`, `Clients`, `ClientReport` | Serde typed report with `schema` (`opencode-go-switcher.receiver.v2`), `ok`, `result`, `exit_code`, and `clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`). `#[serde(deny_unknown_fields)]` rejects extra fields and stale v1 reports. |
+| `Report`, `Clients`, `ClientReport` | Serde typed report with `schema` (`opencode-go-switcher.receiver.v3`), `ok`, `result`, `exit_code`, and `clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`, `rune`). `#[serde(deny_unknown_fields)]` rejects extra fields, receiver v2/v1 schemas, omitted/extra clients, unknown values, and Rune-only reasons in the five legacy fields. The `rune` field accepts only its own fixed reasons. |
 | `Schema`, `ReportResult`, `Status`, `Reason` | Typed enums for strict parsing by the fleet/SSH layer: fixed schema, results, statuses, and every per-client reason code listed below. Unknown values fail deserialization. |
-| `Report::is_consistent()` | Checks `ok`, `exit_code`, and the result/status relation for strict dispatch parsing. `ReportResult::exit_code()` returns the protocol exit code `0`–`4`. |
+| `Report::is_consistent()` | Checks `ok`, `exit_code`, per-client status/reason consistency, and the result/status relation for strict dispatch parsing. `ReportResult::exit_code()` returns the protocol exit code `0`–`4`. |
 | Constants | `SCHEMA`, `MAX_TOKEN_BYTES`, `MAX_FILE_BYTES`, `PROVIDER_ID`, `HERMES_ENV_KEY`, `TOKEN_BAR_KEY`. |
 
 ### Remote payload vs Rust local
@@ -73,7 +75,7 @@ if report.is_consistent() && report.result == ReportResult::Updated {
 | Use | Implementation | Notes |
 |-----|----------------|-------|
 | Local controller (Legion) | Rust `receiver::apply` | In-process POSIX local update; no Python on the controller; same report protocol. |
-| Remote SSH targets | Embedded `receiver.py` on stdin | Self-contained remote Python payload (receiver v2); strict SSH dispatch sends the token line plus this payload. Also the conformance reference for the Rust implementation. |
+| Remote SSH targets | Embedded `receiver.py` on stdin | Self-contained remote Python payload (receiver v3); strict SSH dispatch sends the token line plus this payload. Also the conformance reference for the Rust implementation. |
 
 The Cargo package uses `serde` with derive, `serde_json` with `preserve_order`,
 `zeroize`, `tempfile`, and `wait-timeout` for future SSH dispatch. Its default
@@ -90,10 +92,12 @@ crates are not built.
 | Hermes | `~/.hermes` directory | `~/.hermes/.env` line `OPENCODE_GO_API_KEY=<token>` | Hermes reads `OPENCODE_GO_API_KEY` for provider `opencode-go` from `~/.hermes/.env`, preferring the `.env` value over a stale shell export. |
 | Token Bar | `~/.config/token-bar` directory | `~/.config/token-bar/credentials.json` top-level `opencodeGoKey` string | Token Bar reads its OpenCode Go key from `opencodeGoKey` alongside unrelated preferences. Other top-level fields and nested values are preserved; an existing non-string `opencodeGoKey` is refused as `corrupt_json`. |
 | OpenCode | `~/.local/share/opencode` directory | `~/.local/share/opencode/auth.json` entry `opencode-go` = `{"type":"api","key":"<token>"}` | OpenCode 1.19.6 uses `type: "api"` for provider `opencode-go`, not Pi's `api_key`. Other providers, fields, and compatible credential metadata are preserved; an existing OAuth, Pi-style, or malformed `opencode-go` entry is refused as `corrupt_json` and left untouched. |
+| Rune | Registered authenticated default local Rune service (`service.json` under `~/.local/state/opencode` or absolute `$XDG_STATE_HOME/opencode` for the process default) | Rune's own storage under service control, selected via the `opencode-go` integration and credential ID `cred_ogs_` + SHA-256 of `opencode-go-switcher:rune:v1\0` + token | Rune requires its installed, registered, authenticated default local service; this client does not edit Rune SQLite storage, list secrets, or replace credentials. It creates or activates only the deterministically identified OpenCode Go credential, preserves unrelated Rune credentials, and reports `skipped`/`profile_missing` when no registration exists. Registered credentials remain retained by Rune; a successful status means the selected credential changed, not that a live subscription/provider request was validated. |
 
 The receiver updates only these OpenCode Go credentials. It does not edit Pi,
 Gentle Shell, Hermes, Token Bar preference values other than `opencodeGoKey`,
-OpenCode provider selection or other providers, or OpenCode Zen
+OpenCode provider selection or other providers, Rune SQLite storage or other
+Rune credentials, or OpenCode Zen
 (`opencode` / `opencode-zen`, `OPENCODE_API_KEY` / `OPENCODE_ZEN_API_KEY`).
 Existing unrelated keys, comments, line endings, BOMs, nested preferences, and
 provider entries/metadata are preserved. Missing profile directories are never
@@ -128,11 +132,42 @@ is created privately (`0600` on POSIX, inherited Windows ACLs).
   appends one. Complex multiline values or duplicated keys are refused rather
   than rewritten.
 - **Active sessions.** Updates are on disk. Already-running Pi/Gentle Shell
-  sessions, Hermes CLI sessions, Hermes gateways/daemons, Token Bar, and
-  OpenCode may keep a previously loaded credential or environment snapshot in
-  memory. Restart the affected client (and Hermes gateway) or open a new
-  session/reload after switching. This receiver does not signal processes or
-  verify live requests.
+  sessions, Hermes CLI sessions, Hermes gateways/daemons, Token Bar, OpenCode,
+  and Rune may keep a previously loaded credential or environment snapshot in
+  memory. Restart the affected client (and Hermes gateway), reopen Rune's
+  session, or open a new session/reload after switching. This receiver does not
+  signal processes or verify live requests.
+
+## Rune service requirements and overrides
+
+- **Registered authenticated default service.** Rune updates use only the
+  default local Rune service registration (`service.json` in the home's
+  `~/.local/state/opencode` directory, or in an absolute `$XDG_STATE_HOME`
+  `/opencode` directory for process-default runs; explicit synthetic homes
+  ignore process `XDG_STATE_HOME`). The registration must be a private regular
+  file owned by the user, point at loopback `127.0.0.1` or `[::1]` with an
+  explicit port, and include password, PID, and version metadata; unsafe or
+  malformed registrations fail closed without connecting.
+- **Peer verification, no fallback.** Before sending authentication bytes, the
+  adapter verifies the connected TCP peer belongs to the registered PID on
+  Linux (with bounded deadlines). Requests use one keep-alive connection to
+  `GET /api/info` (PID/version identity check), `GET /api/integration/opencode-go`,
+  and `POST /api/credential` or `POST /api/credential/:id/activate`. A missing
+  registration reports `skipped`/`profile_missing` (open Rune to register its
+  service); failures report fixed reasons such as `invalid_service_registration`,
+  `unsafe_service_registration`, `service_unavailable`, `service_mismatch`,
+  `service_protocol_error`, `credential_rejected`, `credential_conflict`,
+  `activation_failed`, or `credential_unverified`.
+- **Credential semantics.** Rune keeps its existing credentials under service
+  control; the switcher creates or activates only its deterministic OpenCode
+  Go credential and verifies it is the active managed connection. It never
+  edits Rune SQLite files, lists credentials or secrets, changes provider
+  selection, or claims installation. Environment overrides
+  (`OPENCODE_SERVER_URL`, or non-default `OPENCODE_*CHANNEL` values) fail closed
+  as `unsupported_override` in process-default runs instead of bypassing the
+  registered service. A selected OpenCode Go credential in Rune is distinct
+  from OpenCode Console entries, external environment overrides, or provider
+  validity; success here is not live subscription/API validation.
 
 ## Remote payload dispatch interface
 
@@ -148,18 +183,22 @@ report = receiver.apply_key(token: str, home=None) -> dict
 - `home` is optional (`str`/`os.PathLike`); it defaults to `HOME` (POSIX) or
   `USERPROFILE` (Windows) and exists to isolate tests and dispatch targets.
 - The returned dict is the same fixed report printed by the CLI, including
-  `schema` (`opencode-go-switcher.receiver.v2`), `ok`, `result`, `exit_code`,
-  and `clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`).
+  `schema` (`opencode-go-switcher.receiver.v3`), `ok`, `result`, `exit_code`,
+  and `clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`,
+  `rune`). Rune uses the registered authenticated default local service under
+  the explicit `home` (isolated) or the process home with absolute
+  `XDG_STATE_HOME` (default); missing registration is `skipped`/`profile_missing`.
 - `receiver.main(argv=None) -> int` is the stdin-only CLI entry point; it returns
   the exit code and writes the JSON line to stdout.
 
 A dispatcher should send the key on stdin only, never in argv or environment,
-parse the JSON line, and require all five clients to be `updated` for complete
+parse the JSON line, and require all six clients to be `updated` for complete
 device/fleet success. Receiver exit `0` only means at least one existing
-profile was updated without a failure (missing profiles are skipped); exit `4`
-is partial, and any other nonzero is not complete. This module makes no network
-calls and has no UI or SSH logic. The Rust controller uses `receiver::apply`
-locally and sends this embedded payload to remote devices over SSH.
+client was updated without a failure (missing profiles/registration are
+skipped); exit `4` is partial, and any other nonzero is not complete. This
+module makes no network calls outside the validated loopback Rune service and
+has no UI or SSH logic. The Rust controller uses `receiver::apply` locally and
+sends this embedded payload to remote devices over SSH.
 
 ## Verification
 
@@ -168,8 +207,11 @@ never read or write a real home or real credentials:
 
 ```sh
 python3 -B -m unittest discover -s tests -p 'test_receiver.py' -v
+python3 -B -m unittest discover -s tests -p 'test_rune.py' -v
 CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
   cargo test --no-default-features --test receiver
+CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
+  cargo test --no-default-features --test rune
 CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
   cargo test --locked --no-default-features
 cargo fmt --check

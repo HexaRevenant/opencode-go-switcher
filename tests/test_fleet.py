@@ -1383,6 +1383,123 @@ class FleetTest(unittest.TestCase):
                 for fragment in (token, "HOSTILE_MARKER", "STDERR_MARKER"):
                     self.assertNotIn(fragment, serialized)
 
+    def test_receiver_v3_wire_strictness_rejects_v2_unknown_and_inconsistent_states(self):
+        fleet = self.load_fleet()
+        token = "sk-fabricated-wire-strict"
+        updated_clients = {
+            name: {"status": "updated", "reason": "updated"}
+            for name in (
+                "pi", "gentle_shell", "hermes", "token_bar", "opencode", "rune"
+            )
+        }
+        valid = {
+            "schema": "opencode-go-switcher.receiver.v3",
+            "ok": True,
+            "result": "updated",
+            "exit_code": 0,
+            "clients": updated_clients,
+        }
+        cases = {}
+        cases["v2-schema"] = dict(valid, schema="opencode-go-switcher.receiver.v2")
+        legacy_clients = {
+            name: {"status": "updated", "reason": "updated"}
+            for name in ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
+        }
+        cases["v2-old-schema"] = {
+            "schema": "opencode-go-switcher.receiver.v2",
+            "ok": True,
+            "result": "updated",
+            "exit_code": 0,
+            "clients": legacy_clients,
+        }
+        cases["missing-rune"] = dict(
+            valid,
+            clients={k: v for k, v in updated_clients.items() if k != "rune"},
+        )
+        cases["extra-client"] = dict(
+            valid,
+            clients={**updated_clients, "extra": {"status": "updated", "reason": "updated"}},
+        )
+        old_with_rune_reason = dict(updated_clients)
+        old_with_rune_reason["pi"] = {
+            "status": "failed",
+            "reason": "service_unavailable",
+        }
+        cases["old-client-rune-reason"] = dict(
+            valid, result="failed", ok=False, exit_code=1,
+            clients=old_with_rune_reason,
+        )
+        old_with_shared_failed = dict(updated_clients)
+        old_with_shared_failed["pi"] = {
+            "status": "failed",
+            "reason": "shared_with_pi",
+        }
+        cases["old-client-shared-failed"] = dict(
+            valid, result="partial", ok=False, exit_code=4,
+            clients=old_with_shared_failed,
+        )
+        rune_with_legacy_reason = dict(updated_clients)
+        rune_with_legacy_reason["rune"] = {
+            "status": "failed",
+            "reason": "shared_with_pi",
+        }
+        cases["rune-legacy-reason"] = dict(
+            valid, result="failed", ok=False, exit_code=1,
+            clients=rune_with_legacy_reason,
+        )
+        rune_skipped_failed_reason = dict(updated_clients)
+        rune_skipped_failed_reason["rune"] = {
+            "status": "skipped",
+            "reason": "service_unavailable",
+        }
+        cases["rune-skipped-failed-reason"] = dict(
+            valid, result="partial", ok=False, exit_code=4,
+            clients=rune_skipped_failed_reason,
+        )
+        rune_failed_updated_reason = dict(updated_clients)
+        rune_failed_updated_reason["rune"] = {
+            "status": "failed",
+            "reason": "updated",
+        }
+        cases["rune-failed-updated-reason"] = dict(
+            valid, result="failed", ok=False, exit_code=1,
+            clients=rune_failed_updated_reason,
+        )
+        inconsistent_ok = dict(valid, ok=False)
+        cases["inconsistent-ok"] = inconsistent_ok
+        cases["raw-reason"] = dict(
+            valid,
+            clients={**updated_clients,
+                     "rune": {"status": "updated", "reason": "{token} RAW"}},
+        )
+        for name, report in cases.items():
+            with self.subTest(name=name):
+                self.set_action(
+                    "192.168.1.31",
+                    "dispatch",
+                    {
+                        "mode": "reply",
+                        "exit": 0,
+                        "stdout": json.dumps(report),
+                        "stderr": "STDERR_MARKER {token}",
+                    },
+                )
+                result, out, err = self.call_dispatch(
+                    fleet, token, selection=["hexatron"], local_addresses=()
+                )
+                self.assert_report_shape(result)
+                self.assertEqual((out, err), ("", ""))
+                self.assertEqual(result["result"], "failed")
+                device = result["devices"][0]
+                self.assertEqual(device["reason"], "invalid_response")
+                for client in device["clients"].values():
+                    self.assertEqual(
+                        client, {"status": "skipped", "reason": "not_attempted"}
+                    )
+                serialized = json.dumps(result)
+                for fragment in (token, "RAW", "STDERR_MARKER"):
+                    self.assertNotIn(fragment, serialized)
+
     def test_partial_and_no_profile_clients_are_not_full_success(self):
         fleet = self.load_fleet()
         token = "sk-fabricated-outcomes"

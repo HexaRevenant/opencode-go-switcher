@@ -4,8 +4,11 @@
 //! isolated loopback mock service bound to an ephemeral port. No test reads a
 //! real profile, service registration, keyring, or credential.
 
+use opencode_go_switcher::fleet::{
+    dispatch_with, DispatchOptions, FleetResult, SshCall, SshOutput, SshTransport, TransportFailure,
+};
 use opencode_go_switcher::receiver::{
-    apply_rune, ClientReport, Reason, Report, Status, MAX_FILE_BYTES,
+    apply, apply_rune, ClientReport, Reason, Report, Status, MAX_FILE_BYTES,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -66,6 +69,60 @@ fn write_registration(home: &Path, payload: &Value, mode: u32) -> PathBuf {
 
 fn write_registration_raw(home: &Path, raw: &[u8], mode: u32) -> PathBuf {
     write_service_bytes(&home.join(".local").join("state"), raw, mode)
+}
+
+fn write_five_profiles(home: &Path, old: &str) {
+    let files: [(&str, String); 5] = [
+        (
+            ".pi/agent/auth.json",
+            serde_json::to_string_pretty(&json!({
+                "anthropic": {"type": "api_key", "key": "keep-pi"},
+                "opencode-go": {"type": "api_key", "key": old},
+            }))
+            .unwrap(),
+        ),
+        (
+            ".gentle-shell/agent/auth.json",
+            serde_json::to_string_pretty(&json!({
+                "openai": {"type": "api_key", "key": "keep-gentle"},
+                "opencode-go": {"type": "api_key", "key": old},
+            }))
+            .unwrap(),
+        ),
+        (
+            ".hermes/.env",
+            format!("OPENCODE_ZEN_API_KEY=keep-zen\nOPENCODE_GO_API_KEY={old}\n"),
+        ),
+        (
+            ".config/token-bar/credentials.json",
+            serde_json::to_string_pretty(&json!({
+                "theme": "dark",
+                "opencodeGoKey": old,
+            }))
+            .unwrap(),
+        ),
+        (
+            ".local/share/opencode/auth.json",
+            serde_json::to_string_pretty(&json!({
+                "anthropic": {"type": "api", "key": "keep-opencode"},
+                "opencode-go": {"type": "api", "key": old, "metadata": {"account": "shared"}},
+            }))
+            .unwrap(),
+        ),
+    ];
+    for (relative, content) in files {
+        let path = home.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+struct NoSsh;
+
+impl SshTransport for NoSsh {
+    fn run(&mut self, _call: &SshCall<'_>) -> Result<SshOutput, TransportFailure> {
+        Err(TransportFailure::SshFailed)
+    }
 }
 
 fn assert_result(report: &ClientReport, status: Status, reason: Reason) {
@@ -1661,6 +1718,100 @@ fn process_home_supports_absolute_xdg_but_synthetic_homes_ignore_it() {
     assert_eq!(server.snapshot().tcp_connections, 1);
     assert_no_secrets(&report, &[token, PASSWORD]);
     assert!(actual_clone.exists() && synthetic_clone.exists());
+}
+
+#[test]
+fn receiver_apply_integrates_rune_and_missing_registration_is_not_full_fleet_success() {
+    let token_a = "sk-fabricated-integrated-A";
+    let token_b = "sk-fabricated-integrated-B";
+    let server = TestServer::start(TestService::new());
+    let (_tmp, home) = fresh_home();
+    write_five_profiles(&home, "sk-fabricated-old");
+    write_registration(
+        &home,
+        &registration(&server.url(), current_pid(), PASSWORD),
+        0o600,
+    );
+    let report_a = apply(&home, token_a);
+    let value_a = serde_json::to_value(&report_a).unwrap();
+    assert_eq!(value_a["schema"], "opencode-go-switcher.receiver.v3");
+    assert_eq!(value_a["result"], "updated");
+    assert_eq!(value_a["exit_code"], 0);
+    assert_eq!(
+        value_a["clients"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "pi",
+            "gentle_shell",
+            "hermes",
+            "token_bar",
+            "opencode",
+            "rune"
+        ]
+    );
+    for client in value_a["clients"].as_object().unwrap().values() {
+        assert_eq!(client["status"], "updated");
+        assert_eq!(client["reason"], "updated");
+    }
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.credentials.len(), 1);
+    assert_eq!(snapshot.credentials[0].id, rune_id(token_a));
+    assert!(snapshot.credentials[0].active);
+    assert!(!serde_json::to_string(&report_a).unwrap().contains(token_a));
+
+    let report_b = apply(&home, token_b);
+    assert_eq!(
+        report_b.result,
+        opencode_go_switcher::receiver::ReportResult::Updated
+    );
+    assert_eq!(server.snapshot().credentials[0].id, rune_id(token_b));
+    assert_eq!(server.snapshot().credentials.len(), 2);
+    assert_eq!(
+        fs::read_to_string(home.join(".hermes/.env")).unwrap(),
+        format!("OPENCODE_ZEN_API_KEY=keep-zen\nOPENCODE_GO_API_KEY={token_b}\n")
+    );
+
+    let options = DispatchOptions {
+        local_home: Some(&home),
+        local_addresses: Some(&["192.168.1.149".to_string()]),
+    };
+    let fleet_report = dispatch_with(token_a, &["legion"], None, &options, &mut NoSsh);
+    assert_eq!(fleet_report.result, FleetResult::Updated);
+    assert_eq!(fleet_report.exit_code, 0);
+
+    let (_tmp2, missing_home) = fresh_home();
+    write_five_profiles(&missing_home, "sk-fabricated-old");
+    let missing = apply(&missing_home, token_a);
+    let missing_value = serde_json::to_value(&missing).unwrap();
+    assert_eq!(
+        missing_value["clients"]["rune"],
+        json!({"status": "skipped", "reason": "profile_missing"})
+    );
+    for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
+        assert_eq!(missing_value["clients"][client]["status"], "updated");
+    }
+    let options_missing = DispatchOptions {
+        local_home: Some(&missing_home),
+        local_addresses: Some(&["192.168.1.149".to_string()]),
+    };
+    let partial = dispatch_with(token_a, &["legion"], None, &options_missing, &mut NoSsh);
+    assert_eq!(partial.result, FleetResult::Partial);
+    assert_eq!(partial.exit_code, 4);
+    assert!(!partial.ok);
+    assert_eq!(partial.devices[0].result, FleetResult::Partial);
+    assert_eq!(
+        partial.devices[0].reason,
+        opencode_go_switcher::fleet::DeviceReason::ClientSkipped
+    );
+    let partial_value = serde_json::to_value(&partial).unwrap();
+    assert_eq!(
+        partial_value["devices"][0]["clients"]["rune"],
+        json!({"status": "skipped", "reason": "profile_missing"})
+    );
 }
 
 #[test]

@@ -670,6 +670,100 @@ class RuneAdapterTest(unittest.TestCase):
         self.assert_result(receiver.apply_rune(self.home, token), "updated", "updated", token)
         self.assertEqual(len(service.credentials), 1)
         self.assertEqual(service.credentials[0]["id"], credential_id(token))
+    def write_five_profiles(self, home, old):
+        home = Path(home)
+        def write(relative, content):
+            path = home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        write(".pi/agent/auth.json", json.dumps({
+            "anthropic": {"type": "api_key", "key": "keep-pi"},
+            "opencode-go": {"type": "api_key", "key": old},
+        }))
+        write(".gentle-shell/agent/auth.json", json.dumps({
+            "openai": {"type": "api_key", "key": "keep-gentle"},
+            "opencode-go": {"type": "api_key", "key": old},
+        }))
+        write(".hermes/.env",
+              f"OPENCODE_ZEN_API_KEY=keep-zen\nOPENCODE_GO_API_KEY={old}\n")
+        write(".config/token-bar/credentials.json", json.dumps({
+            "theme": "dark", "opencodeGoKey": old,
+        }))
+        write(".local/share/opencode/auth.json", json.dumps({
+            "anthropic": {"type": "api", "key": "keep-opencode"},
+            "opencode-go": {"type": "api", "key": old,
+                            "metadata": {"account": "shared"}},
+        }))
+
+    def test_apply_key_integrates_rune_with_five_profiles_and_toggle(self):
+        receiver = self.load_receiver()
+        service, port = self.start_service()
+        self.write_five_profiles(self.home, "sk-fabricated-old")
+        self.write_registration(self.registration(port), home=self.home)
+        token_a = "sk-fabricated-integrated-A"
+        report = receiver.apply_key(token_a, home=self.home)
+        self.assertEqual(report["schema"], "opencode-go-switcher.receiver.v3")
+        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["exit_code"], 0)
+        self.assertTrue(report["ok"])
+        self.assertEqual(
+            list(report["clients"]),
+            ["pi", "gentle_shell", "hermes", "token_bar", "opencode", "rune"],
+        )
+        for client in report["clients"].values():
+            self.assertEqual(client, {"status": "updated", "reason": "updated"})
+        self.assertEqual(len(service.credentials), 1)
+        self.assertEqual(service.credentials[0]["id"], credential_id(token_a))
+        self.assertTrue(service.credentials[0]["active"])
+        self.assertNotIn(token_a, json.dumps(report))
+        for relative in (
+            ".pi/agent/auth.json",
+            ".gentle-shell/agent/auth.json",
+            ".config/token-bar/credentials.json",
+            ".local/share/opencode/auth.json",
+        ):
+            self.assertIn(token_a, (self.home / relative).read_text(encoding="utf-8"))
+        self.assertIn(
+            f"OPENCODE_GO_API_KEY={token_a}\n",
+            (self.home / ".hermes/.env").read_text(encoding="utf-8"),
+        )
+
+        token_b = "sk-fabricated-integrated-B"
+        report_b = receiver.apply_key(token_b, home=self.home)
+        self.assertEqual(report_b["result"], "updated")
+        self.assertEqual(service.credentials[0]["id"], credential_id(token_b))
+        self.assertEqual(len(service.credentials), 2)
+        self.assertIn(token_b, (self.home / ".pi/agent/auth.json").read_text(encoding="utf-8"))
+
+    def test_apply_key_default_home_honors_xdg_but_explicit_home_isolated(self):
+        receiver = self.load_receiver()
+        service, port = self.start_service()
+        self.write_five_profiles(self.home, "sk-fabricated-old")
+        state_root = self.base / "xdg-state"
+        self.write_registration(
+            self.registration(port), state_root=state_root, home=self.home
+        )
+        token_a = "sk-fabricated-default-A"
+        default_report = receiver.apply_key(token_a)
+        self.assertEqual(default_report["schema"], "opencode-go-switcher.receiver.v3")
+        self.assertEqual(default_report["clients"]["rune"],
+                         {"status": "updated", "reason": "updated"})
+        self.assertEqual(len(service.credentials), 1)
+        self.assertEqual(service.credentials[0]["id"], credential_id(token_a))
+
+        requests_before = list(service.requests)
+        service.credentials.clear()
+        token_b = "sk-fabricated-explicit-B"
+        explicit_report = receiver.apply_key(token_b, home=self.home)
+        self.assertEqual(explicit_report["clients"]["rune"],
+                         {"status": "skipped", "reason": "profile_missing"})
+        self.assertEqual(service.requests, requests_before)
+        self.assertEqual(service.credentials, [])
+        self.assertIn(token_b, (self.home / ".pi/agent/auth.json").read_text(encoding="utf-8"))
+        self.assertIn(
+            f"OPENCODE_GO_API_KEY={token_b}\n",
+            (self.home / ".hermes/.env").read_text(encoding="utf-8"),
+        )
 
 
 if __name__ == "__main__":
