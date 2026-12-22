@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -18,9 +20,21 @@ RECEIVER = ROOT / "receiver.py"
 LABEL = "OpenCode Go Switcher"
 ID_DOMAIN = b"opencode-go-switcher:rune:v1\0"
 PASSWORD = "synthetic-service-password"
-PID = 4242
+PID = os.getpid()
 VERSION = "2.0.0-synthetic"
 _MISSING = object()
+_CHILD_LISTENER = """
+import json, socket, sys
+pid, version = int(sys.argv[1]), sys.argv[2]
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept(); c.settimeout(5); data = c.recv(4096)
+print(len(data), flush=True)
+if data:
+    body = json.dumps({"data": {"pid": pid, "version": version}}).encode()
+    c.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Length: " + str(len(body)).encode() + b"\\r\\n\\r\\n" + body)
+c.close(); s.close()
+"""
 
 
 def credential_id(token):
@@ -166,10 +180,12 @@ class RuneAdapterTest(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def start_service(self, service=None, ipv6=False):
+    def start_service(self, service=None, ipv6=False, defer_accept=False):
         service = service or FakeService()
         server_cls = _IPv6HTTPServer if ipv6 else HTTPServer
         server = server_cls(("::1" if ipv6 else "127.0.0.1", 0), _Handler)
+        if defer_accept:
+            server.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 1)
         server.service = service
         thread = threading.Thread(target=server.serve_forever,
                                   kwargs={"poll_interval": 0.01}, daemon=True)
@@ -533,6 +549,26 @@ class RuneAdapterTest(unittest.TestCase):
 
     # -- protocol safety, pinned socket, XDG, and overrides -------------
 
+    def test_stale_reassigned_port_receives_no_bytes_before_peer_check(self):
+        receiver = self.load_receiver()
+        token = "sk-synthetic-stale-port"
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", _CHILD_LISTENER, str(PID), VERSION],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(timeout=5)))
+        port = int(proc.stdout.readline())
+        home = self.base / "stale-port"
+        home.mkdir()
+        self.write_registration(self.registration(port, password=PASSWORD), home=home)
+        self.assert_result(
+            receiver.apply_rune(home, token), "failed", "service_unavailable",
+            token, PASSWORD, str(port),
+        )
+        self.assertEqual(int(proc.stdout.readline()), 0)
+
     def test_protocol_errors_do_not_retry_or_open_a_second_socket(self):
         receiver = self.load_receiver()
         token = "sk-synthetic-protocol"
@@ -625,6 +661,15 @@ class RuneAdapterTest(unittest.TestCase):
         self.write_registration(self.registration(
             port, password=PASSWORD, url=f"http://[::1]:{port}/"))
         self.assert_result(receiver.apply_rune(self.home, token), "updated", "updated", token)
+
+    def test_deferred_accept_is_verified_within_bounded_deadline(self):
+        receiver = self.load_receiver()
+        service, port = self.start_service(defer_accept=True)
+        token = "sk-synthetic-deferred-accept"
+        self.write_registration(self.registration(port, password=PASSWORD))
+        self.assert_result(receiver.apply_rune(self.home, token), "updated", "updated", token)
+        self.assertEqual(len(service.credentials), 1)
+        self.assertEqual(service.credentials[0]["id"], credential_id(token))
 
 
 if __name__ == "__main__":

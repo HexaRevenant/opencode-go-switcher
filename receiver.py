@@ -736,10 +736,11 @@ def _load_rune_registration(home, use_process_env):
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host, port, family, timeout):
+    def __init__(self, host, port, family, timeout, pid):
         super().__init__(host, port, timeout=timeout)
         self._family = family
         self._connect_attempted = False
+        self._pid = pid
 
     def connect(self):
         if self._connect_attempted:
@@ -749,10 +750,145 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         try:
             sock.settimeout(self.timeout)
             sock.connect((self.host, self.port))
-        except OSError:
+            _verify_rune_peer(sock, self._pid, self.timeout)
+        except ClientFailure:
+            sock.close()
+            raise
+        except Exception:
             sock.close()
             raise ClientFailure("service_unavailable")
         self.sock = sock
+
+
+def _verify_rune_peer_linux(sock, pid, deadline):
+    peer, local = sock.getpeername(), sock.getsockname()
+    family = sock.family
+    path = "/proc/net/tcp6" if family == socket.AF_INET6 else "/proc/net/tcp"
+
+    def decode(value):
+        raw = bytes.fromhex(value)
+        if family == socket.AF_INET:
+            return socket.inet_ntop(family, raw[::-1])
+        raw = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+        return socket.inet_ntop(family, raw)
+
+    while True:
+        inodes = set()
+        try:
+            with open(path, "r", encoding="ascii") as handle:
+                next(handle, None)
+                for line in handle:
+                    fields = line.split()
+                    if len(fields) < 10 or fields[3] != "01":
+                        continue
+                    lhex, lport = fields[1].split(":")
+                    rhex, rport = fields[2].split(":")
+                    if (decode(lhex) == peer[0] and int(lport, 16) == peer[1]
+                            and decode(rhex) == local[0] and int(rport, 16) == local[1]):
+                        inodes.add(fields[9])
+            fd_dir = f"/proc/{pid}/fd"
+            fds = os.listdir(fd_dir)
+        except (OSError, ValueError):
+            raise ClientFailure("service_unavailable")
+        if len(inodes) == 1:
+            inode = next(iter(inodes))
+            for name in fds:
+                try:
+                    info = os.stat(f"{fd_dir}/{name}")
+                except OSError:
+                    continue
+                if stat.S_ISSOCK(info.st_mode) and str(info.st_ino) == inode:
+                    return
+        if time.monotonic() >= deadline:
+            raise ClientFailure("service_unavailable")
+        time.sleep(0.01)
+
+
+def _verify_rune_peer_darwin(sock, pid, deadline):
+    import subprocess
+    peer, local = sock.getpeername(), sock.getsockname()
+
+    def endpoint(address):
+        host = f"[{address[0]}]" if ":" in address[0] else address[0]
+        return f"{host}:{address[1]}"
+
+    expected = f"n{endpoint(peer)}->{endpoint(local)}"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ClientFailure("service_unavailable")
+        try:
+            result = subprocess.run(
+                ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-iTCP",
+                 "-sTCP:ESTABLISHED", "-Fn"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=remaining, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise ClientFailure("service_unavailable")
+        if result.returncode == 0 and expected in result.stdout.decode(
+                "ascii", "replace").splitlines():
+            return
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
+def _verify_rune_peer_windows(sock, pid, deadline):
+    import ctypes
+    import struct
+    api = ctypes.WinDLL("iphlpapi", use_last_error=True).GetExtendedTcpTable
+    api.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.c_int, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    api.restype = ctypes.c_uint32
+    peer, local = sock.getpeername(), sock.getsockname()
+    is_v6 = sock.family == socket.AF_INET6
+    af = int(socket.AF_INET6 if is_v6 else socket.AF_INET)
+    peer_ip = socket.inet_pton(af, peer[0].split("%")[0])
+    local_ip = socket.inet_pton(af, local[0].split("%")[0])
+    while True:
+        size = ctypes.c_uint32(0)
+        api(None, ctypes.byref(size), False, af, 5, 0)
+        if size.value:
+            buf = ctypes.create_string_buffer(size.value)
+            actual = ctypes.c_uint32(size.value)
+            rc = api(buf, ctypes.byref(actual), False, af, 5, 0)
+            raw = buf.raw
+            if rc == 0 and len(raw) >= 4:
+                count = struct.unpack_from("<I", raw, 0)[0]
+                offset, row_size = 4, (56 if is_v6 else 24)
+                for _ in range(count):
+                    if offset + row_size > len(raw):
+                        break
+                    if is_v6:
+                        la, ra = raw[offset:offset + 16], raw[offset + 24:offset + 40]
+                        lp = int.from_bytes(raw[offset + 20:offset + 24], "little")
+                        rp = int.from_bytes(raw[offset + 44:offset + 48], "little")
+                        state = int.from_bytes(raw[offset + 48:offset + 52], "little")
+                        owner = int.from_bytes(raw[offset + 52:offset + 56], "little")
+                    else:
+                        state, la, lp, ra, rp, owner = struct.unpack_from(
+                            "<IIIIII", raw, offset)
+                        la, ra = la.to_bytes(4, "little"), ra.to_bytes(4, "little")
+                    if (state == 5 and owner == pid and la == peer_ip
+                            and ra == local_ip
+                            and socket.ntohs(lp & 0xFFFF) == peer[1]
+                            and socket.ntohs(rp & 0xFFFF) == local[1]):
+                        return
+                    offset += row_size
+        if time.monotonic() >= deadline:
+            raise ClientFailure("service_unavailable")
+        time.sleep(0.01)
+
+
+def _verify_rune_peer(sock, pid, timeout):
+    deadline = time.monotonic() + min(timeout, 2.8)
+    if sys.platform.startswith("linux"):
+        _verify_rune_peer_linux(sock, pid, deadline)
+    elif sys.platform == "darwin":
+        _verify_rune_peer_darwin(sock, pid, deadline)
+    elif os.name == "nt":
+        _verify_rune_peer_windows(sock, pid, deadline)
+    else:
+        raise ClientFailure("service_unavailable")
 
 
 class _RuneServiceClient:
@@ -764,7 +900,7 @@ class _RuneServiceClient:
         self._authorization = "Basic " + credentials
         self.connection = _PinnedHTTPConnection(
             registration["host"], registration["port"],
-            registration["family"], RUNE_IO_TIMEOUT,
+            registration["family"], RUNE_IO_TIMEOUT, registration["pid"],
         )
 
     def close(self):
