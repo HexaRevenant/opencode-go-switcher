@@ -130,6 +130,7 @@ struct Widgets {
     result_summary: gtk::Label,
     result_detail: gtk::Label,
     results_grid: gtk::Grid,
+    results_scroller: gtk::ScrolledWindow,
     result_restart: gtk::Label,
 }
 
@@ -217,6 +218,7 @@ pub struct SwitcherApp {
     pub result_detail: gtk::Label,
     pub results_grid: gtk::Grid,
     pub result_restart: gtk::Label,
+    results_scroller: gtk::ScrolledWindow,
     account_active_summary: gtk::Label,
     account_empty_label: gtk::Label,
     account_rows: Rc<RefCell<BTreeMap<String, gtk::ListBoxRow>>>,
@@ -597,6 +599,7 @@ fn build_widgets() -> Widgets {
     let results_scroller =
         gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     results_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    results_scroller.set_propagate_natural_height(true);
     results_scroller.add(&results_grid);
     results_box.pack_start(&results_scroller, false, false, 0);
     let result_restart = label("");
@@ -652,6 +655,7 @@ fn build_widgets() -> Widgets {
         result_summary,
         result_detail,
         results_grid,
+        results_scroller,
         result_restart,
     }
 }
@@ -699,6 +703,7 @@ impl SwitcherApp {
             result_detail: widgets.result_detail.clone(),
             results_grid: widgets.results_grid.clone(),
             result_restart: widgets.result_restart.clone(),
+            results_scroller: widgets.results_scroller.clone(),
             account_rows: widgets.account_rows.clone(),
             account_active_labels: widgets.account_active_labels.clone(),
             account_state_labels: widgets.account_state_labels.clone(),
@@ -807,6 +812,7 @@ impl Widgets {
             result_detail: app.result_detail.clone(),
             results_grid: app.results_grid.clone(),
             result_restart: app.result_restart.clone(),
+            results_scroller: app.results_scroller.clone(),
         }
     }
 }
@@ -930,6 +936,39 @@ fn sync_keyring_visibility_from_state(shared: &Rc<RefCell<State>>, widgets: &Wid
     apply_keyring_visibility(widgets, error);
 }
 
+fn set_results_expanded(widgets: &Widgets, expanded: bool) {
+    if expanded {
+        let width = widgets.results_grid.allocation().width().max(1);
+        let height = widgets.results_grid.preferred_height_for_width(width).1;
+        widgets.results_scroller.set_max_content_height(height);
+    } else {
+        widgets.results_scroller.set_max_content_height(-1);
+    }
+    let results_frame = widgets
+        .results_scroller
+        .parent()
+        .and_then(|parent| parent.parent())
+        .and_then(|parent| parent.downcast::<gtk::Frame>().ok());
+    if let Some(results_frame) = results_frame {
+        results_frame.set_vexpand(expanded);
+        if let Some(right_column) = results_frame
+            .parent()
+            .and_then(|parent| parent.downcast::<gtk::Box>().ok())
+        {
+            right_column.set_child_packing(
+                &results_frame,
+                expanded,
+                expanded,
+                0,
+                gtk::PackType::Start,
+            );
+            right_column.queue_resize();
+        }
+        results_frame.queue_resize();
+    }
+    widgets.results_scroller.queue_resize();
+}
+
 fn clear_results(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     if shared.borrow().running {
         return;
@@ -940,6 +979,7 @@ fn clear_results(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     widgets.result_summary.set_text("No results yet.");
     widgets.result_detail.set_text("");
     widgets.result_restart.set_text("");
+    set_results_expanded(widgets, false);
 }
 
 fn selected_ids(widgets: &Widgets) -> Vec<DeviceId> {
@@ -2125,6 +2165,7 @@ fn start_dispatch(
     );
     widgets.result_restart.set_text("");
     widgets.feedback_label.set_text("");
+    set_results_expanded(widgets, false);
     update_controls(widgets, shared);
 
     let (sender, receiver) = std::sync::mpsc::channel::<(u64, String, Result<FleetReport, ()>)>();
@@ -2227,6 +2268,7 @@ fn render_unexpected_failure(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
         .result_detail
         .set_text("No credentials are shown. Check SSH access and the keyring, then try again.");
     widgets.result_restart.set_text("");
+    set_results_expanded(widgets, false);
 }
 
 fn render_report(
@@ -2271,6 +2313,7 @@ fn render_report(
             .result_detail
             .set_text(&format!("{detail} No device results were returned."));
         widgets.result_restart.set_text("");
+        set_results_expanded(widgets, false);
         return;
     }
     let detail = match rune_hint(report) {
@@ -2311,6 +2354,7 @@ fn render_report(
     }
     widgets.results_grid.show_all();
     widgets.result_restart.set_text(RESTART_ACTION);
+    set_results_expanded(widgets, true);
 }
 
 fn on_destroy(widgets: &Widgets, shared: &Rc<RefCell<State>>) {

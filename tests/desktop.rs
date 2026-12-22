@@ -176,6 +176,20 @@ fn pump_until<F: FnMut() -> bool>(mut predicate: F, description: &str) {
     drain_events();
 }
 
+fn pump_for<F: FnMut() -> bool>(mut predicate: F, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        drain_events();
+        if predicate() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 struct WindowGuard(gtk::Window);
 
 impl Drop for WindowGuard {
@@ -1548,6 +1562,20 @@ fn scroll_ancestor(widget: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
     None
 }
 
+fn frame_ancestor(widget: &gtk::Widget) -> Option<gtk::Frame> {
+    let mut parent = widget.parent();
+    while let Some(current) = parent {
+        if current.is::<gtk::Window>() {
+            break;
+        }
+        if let Some(frame) = current.downcast_ref::<gtk::Frame>() {
+            return Some(frame.clone());
+        }
+        parent = current.parent();
+    }
+    None
+}
+
 #[test]
 fn primary_apply_footer_is_visible_focusable_and_outside_the_scroller() {
     let (_tmp, _guard) = isolate_env();
@@ -2523,6 +2551,242 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             .result_detail
             .text()
             .contains("Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune"));
+    });
+}
+
+#[test]
+fn six_device_results_use_available_height_without_clipping_and_collapse_when_cleared() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::with_accounts(&[("u-1", "Alpha", TOKENS[0].1)]);
+        let mut devices = Vec::new();
+        for id in ALL_IDS {
+            let clients = Clients {
+                pi: client(Status::Updated, Reason::Updated),
+                gentle_shell: client(Status::Updated, Reason::Updated),
+                hermes: client(Status::Updated, Reason::Updated),
+                token_bar: client(Status::Updated, Reason::Updated),
+                opencode: client(Status::Updated, Reason::Updated),
+                rune: client(Status::Skipped, Reason::ProfileMissing),
+            };
+            devices.push(device_result(
+                id,
+                FleetResult::Partial,
+                DeviceReason::ClientSkipped,
+                if id == DeviceId::Legion {
+                    Transport::Local
+                } else {
+                    Transport::Ssh
+                },
+                clients,
+            ));
+        }
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Partial,
+            devices,
+        )));
+        let app = make_app(store, dispatch);
+        let _window_guard = WindowGuard(app.window.clone());
+        app.window.set_default_size(1800, 1000);
+        show_app(&app);
+        select_account(&app, "u-1");
+        app.select_all_check.clicked();
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        app.confirm_dialog()
+            .expect("confirmation")
+            .response(gtk::ResponseType::Ok);
+        pump_until(
+            || {
+                !app.running()
+                    && app.result_summary.text().contains("Partial")
+                    && app.results_grid.children().len() == 56
+            },
+            "six-device partial results",
+        );
+        let results_scroller = scroll_ancestor(app.results_grid.upcast_ref::<gtk::Widget>())
+            .expect("results scroller");
+        let results_viewport = app.results_grid.parent().expect("results viewport");
+        let results_frame =
+            frame_ancestor(app.results_grid.upcast_ref::<gtk::Widget>()).expect("results frame");
+
+        let settle_layout = || {
+            pump_for(
+                || {
+                    app.results_grid
+                        .child_at(0, 6)
+                        .is_some_and(|cell| cell.allocation().height() > 1)
+                },
+                Duration::from_millis(2000),
+            );
+            drain_events();
+        };
+        let assert_geometry = |expected_size: (i32, i32)| {
+            assert_eq!(app.window.size(), expected_size);
+            let scroller = scroll_ancestor(app.results_grid.upcast_ref::<gtk::Widget>())
+                .expect("results scroller");
+            let viewport = app.results_grid.parent().expect("results viewport");
+            assert!(scroller.is_realized() && viewport.is_realized());
+            let viewport_height = viewport.allocation().height();
+            assert!(viewport_height > 0);
+            let header = app.results_grid.child_at(0, 0).expect("header cell");
+            let last_device = app.results_grid.child_at(0, 6).expect("sixth device cell");
+            let last_result = app.results_grid.child_at(7, 6).expect("sixth result cell");
+            for cell in [&header, &last_device, &last_result] {
+                assert!(cell.is_realized());
+                assert!(
+                    cell.allocation().height() > 1,
+                    "result cell allocation {expected_size:?}: {:?}",
+                    cell.allocation()
+                );
+            }
+            let (_, header_y) = header
+                .translate_coordinates(&viewport, 0, 0)
+                .expect("header coordinates");
+            let (_, last_device_y) = last_device
+                .translate_coordinates(&viewport, 0, 0)
+                .expect("sixth device coordinates");
+            let (_, last_result_y) = last_result
+                .translate_coordinates(&viewport, 0, 0)
+                .expect("sixth result coordinates");
+            let header_bottom = header_y + header.allocation().height();
+            let last_device_bottom = last_device_y + last_device.allocation().height();
+            let last_result_bottom = last_result_y + last_result.allocation().height();
+            assert!(header_y >= 0);
+            assert!(header_bottom <= viewport_height);
+            assert!(last_device_y >= header_bottom);
+            assert!(
+                last_device_bottom <= viewport_height,
+                "viewport height {viewport_height} must include sixth device row bottom {last_device_bottom} at {expected_size:?}"
+            );
+            assert!(
+                last_result_bottom <= viewport_height,
+                "viewport height {viewport_height} must include sixth result bottom {last_result_bottom} at {expected_size:?}"
+            );
+            assert!(
+                scroller.hadjustment().upper() > scroller.hadjustment().page_size()
+                    || scroller.allocation().width() >= 760
+            );
+            let mut labels = vec![
+                app.result_summary.clone(),
+                app.result_detail.clone(),
+                app.result_restart.clone(),
+            ];
+            labels.extend(
+                app.results_grid
+                    .children()
+                    .into_iter()
+                    .filter_map(|child| child.downcast::<gtk::Label>().ok()),
+            );
+            for label in labels {
+                let allocation = label.allocation();
+                assert!(allocation.width() > 0 && allocation.height() > 0);
+                let (_, needed) = label.preferred_height_for_width(allocation.width());
+                assert!(
+                    allocation.height() >= needed,
+                    "wrapped label {:?} clipped: height {} needs {needed} at width {} ({expected_size:?})",
+                    label.text(),
+                    allocation.height(),
+                    allocation.width()
+                );
+            }
+            let frame = frame_ancestor(app.results_grid.upcast_ref::<gtk::Widget>())
+                .expect("results frame");
+            let right_column = frame
+                .parent()
+                .and_then(|parent| parent.downcast::<gtk::Box>().ok())
+                .expect("results right column");
+            let (_, frame_y) = frame
+                .translate_coordinates(&right_column, 0, 0)
+                .expect("frame coordinates");
+            let frame_bottom = frame_y + frame.allocation().height();
+            let column_height = right_column.allocation().height();
+            assert!(frame_bottom <= column_height);
+            assert!(
+                column_height - frame_bottom <= 8,
+                "results frame must use available vertical space at {expected_size:?}: gap {}",
+                column_height - frame_bottom
+            );
+        };
+
+        settle_layout();
+        assert_geometry((1800, 1000));
+        let content = app.window.child().expect("window content");
+        let (_, restart_y) = app
+            .result_restart
+            .translate_coordinates(&content, 0, 0)
+            .expect("restart guidance coordinates");
+        let (_, footer_y) = app
+            .apply_button
+            .translate_coordinates(&content, 0, 0)
+            .expect("footer coordinates");
+        let restart_bottom = restart_y + app.result_restart.allocation().height();
+        assert!(
+            restart_y >= 0
+                && restart_bottom <= footer_y
+                && restart_bottom <= content.allocation().height(),
+            "restart guidance must fit above the footer at 1800x1000: bottom {restart_bottom}, footer {footer_y}, content {}",
+            content.allocation().height()
+        );
+        let last_result = app.results_grid.child_at(7, 6).expect("last result cell");
+        let (_, last_result_y) = last_result
+            .translate_coordinates(&content, 0, 0)
+            .expect("last result coordinates");
+        let last_result_bottom = last_result_y + last_result.allocation().height();
+        assert!(
+            restart_y <= last_result_bottom + 40,
+            "restart guidance must stay close below the table at 1800x1000: restart {restart_y}, table bottom {last_result_bottom}"
+        );
+
+        app.window.resize(1040, 700);
+        pump_until(|| app.window.size() == (1040, 700), "narrow window size");
+        pump_for(
+            || results_viewport.allocation().width() < 1000,
+            Duration::from_millis(2000),
+        );
+        settle_layout();
+        assert_geometry((1040, 700));
+        let main_scroller =
+            scroll_ancestor(app.device_checks[&DeviceId::Unnamed].upcast_ref::<gtk::Widget>())
+                .expect("main outer scroller");
+        assert!(
+            main_scroller.vadjustment().upper() > main_scroller.vadjustment().page_size(),
+            "main outer scrolling must remain usable at 1040x700"
+        );
+        assert!(
+            results_scroller.hadjustment().upper() > results_scroller.hadjustment().page_size(),
+            "results columns must remain horizontally scrollable at 1040x700"
+        );
+        assert!(scroll_ancestor(app.apply_button.upcast_ref::<gtk::Widget>()).is_none());
+
+        let populated_frame_height = results_frame.allocation().height();
+        let populated_scroller_height = results_scroller.allocation().height();
+        app.select_all_check.clicked();
+        pump_until(
+            || {
+                app.result_summary.text().contains("No results yet")
+                    && app.results_grid.children().is_empty()
+            },
+            "cleared results",
+        );
+        pump_for(
+            || {
+                results_frame.allocation().height() * 2 < populated_frame_height
+                    && results_scroller.allocation().height() * 2 < populated_scroller_height
+            },
+            Duration::from_millis(2000),
+        );
+        assert!(
+            results_frame.allocation().height() * 2 < populated_frame_height,
+            "empty results frame must stay compact: {} vs {populated_frame_height}",
+            results_frame.allocation().height()
+        );
+        assert!(
+            results_scroller.allocation().height() * 2 < populated_scroller_height,
+            "empty results scroller must stay compact: {} vs {populated_scroller_height}",
+            results_scroller.allocation().height()
+        );
     });
 }
 
