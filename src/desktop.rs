@@ -948,22 +948,26 @@ fn update_results_height(grid: &gtk::Grid, scroller: &gtk::ScrolledWindow, width
     } else {
         grid.preferred_height_for_width(width.max(1)).1
     };
-    if scroller.max_content_height() != height {
-        scroller.set_max_content_height(height);
-        scroller.queue_resize();
+    let minimum = scroller.min_content_height();
+    if minimum == height && scroller.max_content_height() == height {
+        return;
     }
+    if height < minimum {
+        scroller.set_min_content_height(height);
+        scroller.set_max_content_height(height);
+    } else {
+        scroller.set_max_content_height(height);
+        scroller.set_min_content_height(height);
+    }
+    scroller.queue_resize();
 }
 
 fn set_results_expanded(widgets: &Widgets, expanded: bool) {
-    if expanded {
-        update_results_height(
-            &widgets.results_grid,
-            &widgets.results_scroller,
-            widgets.results_grid.allocation().width(),
-        );
-    } else {
-        widgets.results_scroller.set_max_content_height(-1);
-    }
+    update_results_height(
+        &widgets.results_grid,
+        &widgets.results_scroller,
+        widgets.results_grid.allocation().width(),
+    );
     let results_frame = widgets
         .results_scroller
         .parent()
