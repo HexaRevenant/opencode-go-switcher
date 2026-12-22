@@ -4,6 +4,8 @@
 //! injected fake keyring and dispatch seams only. No test reads real homes,
 //! credentials, keyring services, SSH configuration, or contacts any host.
 
+#![cfg(not(windows))]
+
 use gtk::prelude::*;
 use opencode_go_switcher::desktop::{
     Dispatcher, SwitcherApp, DESCRIPTION, RESTART_ACTION, WINDOW_TITLE,

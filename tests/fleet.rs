@@ -4,6 +4,8 @@
 //! an in-memory transport or a temporary fake `ssh` executable. No test reads
 //! real homes, credentials, SSH configuration, or contacts a real host.
 
+#![cfg(not(windows))]
+
 use opencode_go_switcher::fleet::{
     dispatch, dispatch_with, list_devices, normalize_selection, normalize_usernames, plan_dispatch,
     DeviceId, DeviceReason, DispatchOptions, FleetReport, FleetResult, InvalidInput, Platform,

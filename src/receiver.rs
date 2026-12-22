@@ -17,6 +17,7 @@ use serde_json::{Map, Number, Value};
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use zeroize::Zeroizing;
@@ -248,6 +249,9 @@ deserialize_client_field!(deserialize_rune, "rune");
 pub mod rune;
 pub use rune::apply_rune;
 
+#[cfg(any(windows, test))]
+mod windows;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientReport {
@@ -356,6 +360,48 @@ pub fn apply(home: &Path, token: &str) -> Report {
     apply_with_rune_home(home, home, token)
 }
 
+/// Resolve the real current Windows user profile directory.
+///
+/// This uses the current process token, never a foreign `HOME` or
+/// `USERPROFILE` environment override.
+#[cfg(windows)]
+pub fn current_user_profile_dir() -> Option<std::path::PathBuf> {
+    windows::current_profile_dir()
+}
+
+/// Validate `token` and update profiles under the real current Windows user
+/// profile directory.
+///
+/// Rejected input and per-client failures never raise and never echo tokens,
+/// paths, or raw error text. Rune uses the registered authenticated local
+/// service under the same process-home state policy (including a validated
+/// absolute `XDG_STATE_HOME` override).
+#[cfg(windows)]
+pub fn apply_current_user(token: &str) -> Report {
+    if !valid_token(token) {
+        return invalid_report();
+    }
+    let Some(home) = windows::current_profile_dir() else {
+        return all_failed_report(Reason::InternalError);
+    };
+    if let Err(reason) = windows::check_root_dir(&home) {
+        return all_failed_report(reason);
+    }
+    apply_with_rune_home(&home, Path::new("~"), token)
+}
+
+#[cfg(windows)]
+fn all_failed_report(reason: Reason) -> Report {
+    build_report(Clients {
+        pi: failed(reason),
+        gentle_shell: failed(reason),
+        hermes: failed(reason),
+        token_bar: failed(reason),
+        opencode: failed(reason),
+        rune: failed(reason),
+    })
+}
+
 /// Local fleet entry point: update the five file clients under `home`.
 ///
 /// For an omitted local home (`process_default == true`), Rune receives the
@@ -364,6 +410,7 @@ pub fn apply(home: &Path, token: &str) -> Report {
 /// `XDG_STATE_HOME`, and enforces OpenCode override checks without relying on
 /// lexical path equality. Explicit synthetic homes pass `false` and stay
 /// isolated from process state and services.
+#[cfg(not(windows))]
 pub(crate) fn apply_local(home: &Path, token: &str, process_default: bool) -> Report {
     let rune_home = if process_default {
         Path::new("~")
@@ -465,11 +512,25 @@ fn lstat_or_none(path: &Path) -> Result<Option<fs::Metadata>, Reason> {
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
         }
+        #[cfg(windows)]
+        Err(error) if matches!(error.raw_os_error(), Some(2 | 3 | 267)) => Ok(None),
         Err(_) => Err(Reason::ReadFailed),
     }
 }
 
+#[cfg(windows)]
+fn is_link_like(metadata: &fs::Metadata) -> bool {
+    windows::is_reparse_metadata(metadata)
+}
+
+#[cfg(not(windows))]
+fn is_link_like(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
 fn ensure_safe_profile_dir(path: &Path, home: &Path) -> Result<bool, Reason> {
+    #[cfg(windows)]
+    windows::check_root_dir(home)?;
     let relative = path
         .strip_prefix(home)
         .map_err(|_| Reason::SymlinkRefused)?;
@@ -482,17 +543,17 @@ fn ensure_safe_profile_dir(path: &Path, home: &Path) -> Result<bool, Reason> {
         let Some(info) = lstat_or_none(&current)? else {
             return Ok(false);
         };
-        let file_type = info.file_type();
-        if file_type.is_symlink() {
+        if is_link_like(&info) {
             return Err(Reason::SymlinkRefused);
         }
-        if !file_type.is_dir() {
+        if !info.file_type().is_dir() {
             return Err(Reason::NotADirectory);
         }
     }
     Ok(true)
 }
 
+#[cfg(not(windows))]
 fn is_alias_path(path: &Path, target: &Path) -> bool {
     if fs::symlink_metadata(path).is_err() {
         return false;
@@ -506,25 +567,49 @@ fn is_alias_path(path: &Path, target: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn is_alias_path(path: &Path, target: &Path) -> bool {
+    windows::is_safe_alias(path, target)
+}
+
 fn read_optional_regular(path: &Path) -> Result<Option<Vec<u8>>, Reason> {
     let Some(info) = lstat_or_none(path)? else {
         return Ok(None);
     };
-    let file_type = info.file_type();
-    if file_type.is_symlink() {
+    if is_link_like(&info) {
         return Err(Reason::SymlinkRefused);
     }
-    if !file_type.is_file() {
+    if !info.file_type().is_file() {
         return Err(Reason::NotRegularFile);
     }
     if info.len() > MAX_FILE_BYTES as u64 {
         return Err(Reason::FileTooLarge);
     }
+    #[cfg(windows)]
+    let file = match windows::open_read_no_follow(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(reason) => return Err(reason),
+    };
+    #[cfg(not(windows))]
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Reason::ReadFailed),
     };
+    #[cfg(windows)]
+    {
+        let metadata = file.metadata().map_err(|_| Reason::ReadFailed)?;
+        if windows::is_reparse_metadata(&metadata) {
+            return Err(Reason::SymlinkRefused);
+        }
+        if !metadata.file_type().is_file() {
+            return Err(Reason::NotRegularFile);
+        }
+        if metadata.len() > MAX_FILE_BYTES as u64 {
+            return Err(Reason::FileTooLarge);
+        }
+    }
     let mut data = Vec::new();
     let limit = (MAX_FILE_BYTES + 1) as u64;
     file.take(limit)
@@ -536,6 +621,7 @@ fn read_optional_regular(path: &Path) -> Result<Option<Vec<u8>>, Reason> {
     Ok(Some(data))
 }
 
+#[cfg(not(windows))]
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), Reason> {
     let parent = path.parent().ok_or(Reason::WriteFailed)?;
     let mut temp = tempfile::Builder::new()
@@ -553,6 +639,29 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), Reason> {
     if let Ok(directory) = fs::File::open(parent) {
         let _ = directory.sync_all();
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn atomic_write(path: &Path, content: &[u8]) -> Result<(), Reason> {
+    let parent = path.parent().ok_or(Reason::WriteFailed)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".tmp-")
+        .tempfile_in(parent)
+        .map_err(|_| Reason::WriteFailed)?;
+    temp.as_file_mut()
+        .write_all(content)
+        .map_err(|_| Reason::WriteFailed)?;
+    temp.as_file().sync_all().map_err(|_| Reason::WriteFailed)?;
+    if let Some(info) = lstat_or_none(path)? {
+        if is_link_like(&info) {
+            return Err(Reason::SymlinkRefused);
+        }
+        if !info.file_type().is_file() {
+            return Err(Reason::NotRegularFile);
+        }
+    }
+    temp.persist(path).map_err(|_| Reason::WriteFailed)?;
     Ok(())
 }
 
@@ -810,7 +919,7 @@ fn gentle_config_mode(gentle_root: &Path) -> Result<GentleMode, Reason> {
         return Ok(GentleMode::Default);
     };
     let root_type = root_info.file_type();
-    if root_type.is_symlink() {
+    if is_link_like(&root_info) {
         return Ok(GentleMode::Default);
     }
     if !root_type.is_dir() {
@@ -821,7 +930,7 @@ fn gentle_config_mode(gentle_root: &Path) -> Result<GentleMode, Reason> {
         return Ok(GentleMode::Default);
     };
     let config_type = config_info.file_type();
-    if config_type.is_symlink() {
+    if is_link_like(&config_info) {
         return Err(Reason::SymlinkRefused);
     }
     if !config_type.is_file() {
@@ -851,6 +960,10 @@ fn process_gentle(
     pi_result: &ClientReport,
     pi_dir_exists: bool,
 ) -> ClientReport {
+    #[cfg(windows)]
+    if let Err(reason) = windows::check_root_dir(home) {
+        return failed(reason);
+    }
     let gentle_root = home.join(".gentle-shell");
     let gentle_dir = gentle_root.join("agent");
     let pi_dir = home.join(".pi").join("agent");
@@ -875,7 +988,7 @@ fn process_gentle(
     }
     let auth_path = gentle_dir.join("auth.json");
     match lstat_or_none(&auth_path) {
-        Ok(Some(info)) if info.file_type().is_symlink() => {
+        Ok(Some(info)) if is_link_like(&info) => {
             let pi_auth = pi_dir.join("auth.json");
             if pi_dir_exists && is_alias_path(&auth_path, &pi_auth) {
                 return shared_with_pi(pi_result);

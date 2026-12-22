@@ -14,13 +14,24 @@ use super::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::env;
-use std::fs::{self, OpenOptions};
+#[cfg(target_os = "linux")]
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::net::IpAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(not(windows))]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(not(windows))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -37,6 +48,9 @@ const RUNE_MAX_PASSWORD_CHARS: usize = 4096;
 const RUNE_MAX_VERSION_CHARS: usize = 512;
 const RUNE_MAX_ID_CHARS: usize = 512;
 const RUNE_MAX_CONNECTIONS: usize = 1024;
+
+#[cfg(any(windows, test))]
+mod windows;
 
 /// Update Rune's OpenCode Go selection through the authenticated private local
 /// service registration under `home`.
@@ -194,6 +208,7 @@ fn parse_rune_url(url: &str) -> Result<(Host, u16), Reason> {
     Ok((host, port as u16))
 }
 
+#[cfg(not(windows))]
 fn process_home() -> Option<PathBuf> {
     for key in ["HOME", "USERPROFILE"] {
         if let Some(value) = env::var_os(key) {
@@ -203,6 +218,11 @@ fn process_home() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn process_home() -> Option<PathBuf> {
+    super::windows::current_profile_dir().map(|path| lexical_absolute(&path))
 }
 
 fn resolve_home(home: &Path) -> PathBuf {
@@ -219,6 +239,7 @@ fn resolve_home(home: &Path) -> PathBuf {
     lexical_absolute(&expanded)
 }
 
+#[cfg(not(windows))]
 fn lexical_absolute(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -247,18 +268,35 @@ fn lexical_absolute(path: &Path) -> PathBuf {
     }
 }
 
-fn rune_state_dir(home: &Path, use_process_env: bool) -> PathBuf {
+#[cfg(windows)]
+fn lexical_absolute(path: &Path) -> PathBuf {
+    if let Some(text) = path.to_str() {
+        if let Some(normalized) = super::windows::normalize_local_absolute_text(text, false) {
+            return PathBuf::from(normalized);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn rune_state_dir(home: &Path, use_process_env: bool) -> Result<PathBuf, Reason> {
     if use_process_env {
         if let Some(value) = env::var_os("XDG_STATE_HOME") {
             if !value.is_empty() {
                 let path = PathBuf::from(value);
+                #[cfg(windows)]
+                {
+                    super::windows::validate_local_path_for_override(&path)
+                        .map_err(|_| Reason::UnsupportedOverride)?;
+                    return Ok(lexical_absolute(&path).join("opencode"));
+                }
+                #[cfg(not(windows))]
                 if path.is_absolute() {
-                    return lexical_absolute(&path).join("opencode");
+                    return Ok(lexical_absolute(&path).join("opencode"));
                 }
             }
         }
     }
-    home.join(".local").join("state").join("opencode")
+    Ok(home.join(".local").join("state").join("opencode"))
 }
 
 fn rune_override_active() -> bool {
@@ -300,7 +338,7 @@ fn rune_override_active() -> bool {
 }
 
 fn load_registration(home: &Path, use_process_env: bool) -> Result<Option<Registration>, Reason> {
-    let service_dir = rune_state_dir(home, use_process_env);
+    let service_dir = rune_state_dir(home, use_process_env)?;
     let exists = if service_dir.strip_prefix(home).is_ok() {
         ensure_safe_profile_dir(&service_dir, home)?
     } else {
@@ -317,6 +355,7 @@ fn load_registration(home: &Path, use_process_env: bool) -> Result<Option<Regist
     validate_registration(object).map(Some)
 }
 
+#[cfg(not(windows))]
 fn ensure_safe_absolute_dir(path: &Path) -> Result<bool, Reason> {
     if !path.is_absolute() {
         return Ok(false);
@@ -344,6 +383,12 @@ fn ensure_safe_absolute_dir(path: &Path) -> Result<bool, Reason> {
     Ok(true)
 }
 
+#[cfg(windows)]
+fn ensure_safe_absolute_dir(path: &Path) -> Result<bool, Reason> {
+    super::windows::safe_absolute_dir_exists(path)
+}
+
+#[cfg(not(windows))]
 fn read_private_registration(path: &Path) -> Result<Option<Vec<u8>>, Reason> {
     let Some(info) = lstat_or_none(path)? else {
         return Ok(None);
@@ -384,6 +429,43 @@ fn read_private_registration(path: &Path) -> Result<Option<Vec<u8>>, Reason> {
     let handle = file;
     handle
         .take((MAX_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| Reason::ReadFailed)?;
+    if data.len() > MAX_FILE_BYTES {
+        return Err(Reason::FileTooLarge);
+    }
+    Ok(Some(data))
+}
+
+#[cfg(windows)]
+fn read_private_registration(path: &Path) -> Result<Option<Vec<u8>>, Reason> {
+    let Some(info) = lstat_or_none(path)? else {
+        return Ok(None);
+    };
+    if super::is_link_like(&info) {
+        return Err(Reason::SymlinkRefused);
+    }
+    if !info.file_type().is_file() {
+        return Err(Reason::NotRegularFile);
+    }
+    if info.len() > MAX_FILE_BYTES as u64 {
+        return Err(Reason::FileTooLarge);
+    }
+    let Some(file) = super::windows::open_read_no_follow(path)? else {
+        return Ok(None);
+    };
+    let metadata = file.metadata().map_err(|_| Reason::ReadFailed)?;
+    if super::windows::is_reparse_metadata(&metadata) {
+        return Err(Reason::SymlinkRefused);
+    }
+    if !metadata.file_type().is_file() {
+        return Err(Reason::NotRegularFile);
+    }
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err(Reason::FileTooLarge);
+    }
+    let mut data = Vec::new();
+    file.take((MAX_FILE_BYTES as u64) + 1)
         .read_to_end(&mut data)
         .map_err(|_| Reason::ReadFailed)?;
     if data.len() > MAX_FILE_BYTES {
@@ -1050,7 +1132,11 @@ fn verify_peer(stream: &TcpStream, pid: u64, deadline: Instant) -> Result<(), Re
     {
         verify_peer_linux(stream, pid, deadline)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::verify_peer(stream, pid, deadline)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (stream, pid, deadline);
         Err(Reason::ServiceUnavailable)
@@ -1127,6 +1213,7 @@ fn verify_peer_linux(stream: &TcpStream, pid: u64, deadline: Instant) -> Result<
     }
 }
 
+#[cfg(target_os = "linux")]
 fn ip_octets(address: IpAddr) -> Vec<u8> {
     match address {
         IpAddr::V4(address) => address.octets().to_vec(),

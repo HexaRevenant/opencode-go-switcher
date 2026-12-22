@@ -3,6 +3,8 @@
 //! Every test uses disposable synthetic homes and fabricated tokens only. No
 //! test reads or writes a real home, profile, keyring, or credential file.
 
+#![cfg(not(windows))]
+
 use opencode_go_switcher::receiver::{
     apply, valid_token, ClientReport, Reason, Report, ReportResult, Schema, Status, MAX_FILE_BYTES,
     MAX_TOKEN_BYTES, SCHEMA,

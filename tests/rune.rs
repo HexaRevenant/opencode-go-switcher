@@ -4,6 +4,8 @@
 //! isolated loopback mock service bound to an ephemeral port. No test reads a
 //! real profile, service registration, keyring, or credential.
 
+#![cfg(not(windows))]
+
 use opencode_go_switcher::fleet::{
     dispatch_with, DispatchOptions, FleetResult, SshCall, SshOutput, SshTransport, TransportFailure,
 };

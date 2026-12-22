@@ -21,6 +21,16 @@ sha2 = "0.11.3"
 gtk = { version = "=0.18.2", optional = true }
 secret-service = { version = "=6.0.0", features = ["crypto-rust"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
 [features]
 default = ["desktop"]
 desktop = ["dep:gtk", "dep:secret-service"]
