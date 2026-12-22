@@ -149,8 +149,14 @@ result is returned.
   noninteractive auth, and each selected address already trusted in
   `known_hosts`; strict checking never auto-accepts keys. Establish host keys
   out of band; this app never scans or edits `known_hosts`.
-- **SSH usernames.** Leave `usernames` empty to use `~/.ssh/config` or the
-  local SSH default, or pass validated overrides keyed by id or fixed address.
+- **SSH usernames.** The open-ended `dispatch`/`plan_dispatch` API has no
+  built-in per-host username default and does not inject a prefill; leave
+  `usernames` empty to use `~/.ssh/config` or the local SSH default, or pass
+  validated overrides keyed by id or fixed address. The desktop GTK window
+  only seeds its visible editable Windows (.77) (`unnamed`) field at startup
+  with `stramonium`; clearing that field removes the override and passes no
+  explicit `-l`, with no hidden fallback. Other desktop username fields start
+  empty.
 - **Remote Python and profiles.** No app install is needed beyond Python 3 on
   each target: `python3` on Hexatron, Mac mini, Legion, and MacBook Neo (`.97`);
   both Windows targets (`.42` and `.77`) use the fixed `py -3` launcher. The

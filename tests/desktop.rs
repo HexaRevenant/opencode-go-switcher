@@ -2069,6 +2069,254 @@ fn all_and_subset_selection_keep_separate_windows_usernames_and_no_phantom_slot(
     });
 }
 
+#[test]
+fn windows_77_username_prefill_is_seeded_only_on_unnamed_and_stays_editable_without_dispatch() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(FakeStore::new(), dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+
+        assert_eq!(app.username_entries.len(), 6);
+        for id in ALL_IDS {
+            let entry = &app.username_entries[&id];
+            assert!(gtk::prelude::WidgetExt::is_visible(entry));
+            assert!(entry.is_sensitive());
+            assert!(entry.is_editable());
+            if id == DeviceId::Unnamed {
+                assert_eq!(entry.text().as_str(), "stramonium");
+            } else {
+                assert_eq!(entry.text().as_str(), "", "{id:?} must not be prefilled");
+            }
+        }
+        assert!(app.device_checks.values().all(|check| !check.is_active()));
+        assert_eq!(app.selected_account_slot(), "");
+        assert!(app.confirm_dialog().is_none());
+        assert_eq!(dispatch.call_count(), 0);
+    });
+}
+
+#[test]
+fn windows_77_prefill_is_confirmed_and_dispatched_only_when_selected() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Updated,
+            vec![
+                updated_device(DeviceId::Windows),
+                updated_device(DeviceId::Unnamed),
+            ],
+        )));
+        let app = make_app(
+            FakeStore::with_accounts(&[("u-alpha", "Alpha", TOKENS[0].1)]),
+            dispatch.clone(),
+        );
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "u-alpha");
+
+        app.device_checks[&DeviceId::Windows].set_active(true);
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("windows 42 confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Windows — 192.168.1.42 (SSH; default user)"));
+        assert!(!joined.contains("Windows (.77)"));
+        assert!(!joined.contains("stramonium"));
+        assert_eq!(dispatch.call_count(), 0);
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "windows 42 dispatch");
+        assert_eq!(dispatch.call_count(), 1);
+        let call = &dispatch.calls()[0];
+        assert_eq!(call.selection, vec!["windows"]);
+        assert!(call.usernames.is_empty());
+        assert_eq!(
+            app.username_entries[&DeviceId::Unnamed].text().as_str(),
+            "stramonium"
+        );
+
+        app.device_checks[&DeviceId::Windows].set_active(false);
+        app.device_checks[&DeviceId::Unnamed].set_active(true);
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("windows 77 confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Windows (.77) — 192.168.1.77 (SSH username: stramonium)"));
+        assert!(!joined.contains("Windows — 192.168.1.42"));
+        assert_eq!(dispatch.call_count(), 1);
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "windows 77 dispatch");
+        assert_eq!(dispatch.call_count(), 2);
+        let call = &dispatch.calls()[1];
+        assert_eq!(call.selection, vec!["unnamed"]);
+        assert_eq!(
+            call.usernames.get("unnamed").map(String::as_str),
+            Some("stramonium")
+        );
+        assert_eq!(call.usernames.len(), 1);
+    });
+}
+
+#[test]
+fn windows_77_manual_edit_and_clear_replace_prefill_without_fallback() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let dispatch = Arc::new(FakeDispatch::new(make_report(
+            FleetResult::Updated,
+            vec![updated_device(DeviceId::Unnamed)],
+        )));
+        let app = make_app(
+            FakeStore::with_accounts(&[("u-alpha", "Alpha", TOKENS[0].1)]),
+            dispatch.clone(),
+        );
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "u-alpha");
+        app.device_checks[&DeviceId::Unnamed].set_active(true);
+        drain_events();
+        assert_eq!(
+            app.username_entries[&DeviceId::Unnamed].text().as_str(),
+            "stramonium"
+        );
+
+        app.username_entries[&DeviceId::Unnamed].set_text("alice");
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("edited confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Windows (.77) — 192.168.1.77 (SSH username: alice)"));
+        assert!(!joined.contains("stramonium"));
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "edited dispatch");
+        let call = &dispatch.calls()[0];
+        assert_eq!(
+            call.usernames.get("unnamed").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(call.usernames.len(), 1);
+
+        app.username_entries[&DeviceId::Unnamed].set_text("");
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("cleared confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Windows (.77) — 192.168.1.77 (SSH; default user)"));
+        assert!(!joined.contains("stramonium"));
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "cleared dispatch");
+        let call = &dispatch.calls()[1];
+        assert!(call.usernames.is_empty());
+        assert_eq!(app.username_entries[&DeviceId::Unnamed].text().as_str(), "");
+
+        app.username_entries[&DeviceId::Unnamed].set_text("   ");
+        drain_events();
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("whitespace confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("(SSH; default user)"));
+        assert!(!joined.contains("stramonium"));
+        dialog.response(gtk::ResponseType::Ok);
+        pump_until(|| !app.running(), "whitespace dispatch");
+        assert!(dispatch.calls()[2].usernames.is_empty());
+    });
+}
+
+#[test]
+fn windows_77_prefill_edit_and_clear_survive_selection_reload_and_cancel() {
+    let (_tmp, _guard) = isolate_env();
+    run_gtk(|| {
+        let store = FakeStore::with_accounts(&[
+            ("u-alpha", "Alpha", TOKENS[0].1),
+            ("u-bravo", "Bravo", TOKENS[1].1),
+        ]);
+        let dispatch = Arc::new(FakeDispatch::default());
+        let app = make_app(store, dispatch.clone());
+        let _window_guard = WindowGuard(app.window.clone());
+        show_app(&app);
+        select_account(&app, "u-alpha");
+        app.device_checks[&DeviceId::Unnamed].set_active(true);
+        app.device_checks[&DeviceId::Windows].set_active(true);
+        drain_events();
+
+        app.apply_button.clicked();
+        drain_events();
+        app.confirm_dialog()
+            .expect("prefill confirmation")
+            .response(gtk::ResponseType::Cancel);
+        drain_events();
+        assert_eq!(
+            app.username_entries[&DeviceId::Unnamed].text().as_str(),
+            "stramonium"
+        );
+        assert_eq!(dispatch.call_count(), 0);
+
+        app.username_entries[&DeviceId::Unnamed].set_text("alice");
+        app.device_checks[&DeviceId::Windows].set_active(false);
+        app.device_checks[&DeviceId::Windows].set_active(true);
+        drain_events();
+        select_account(&app, "u-bravo");
+        assert_active_account(&app, "u-bravo", "Bravo");
+        app.retry_button.clicked();
+        drain_events();
+        assert_eq!(
+            app.username_entries[&DeviceId::Unnamed].text().as_str(),
+            "alice"
+        );
+        assert_active_account(&app, "u-bravo", "Bravo");
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("edited confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        assert!(texts.join("\n").contains("SSH username: alice"));
+        dialog.response(gtk::ResponseType::Cancel);
+        drain_events();
+        assert_eq!(
+            app.username_entries[&DeviceId::Unnamed].text().as_str(),
+            "alice"
+        );
+        assert_eq!(dispatch.call_count(), 0);
+
+        app.username_entries[&DeviceId::Unnamed].set_text("");
+        drain_events();
+        app.device_checks[&DeviceId::Windows].set_active(false);
+        app.device_checks[&DeviceId::Windows].set_active(true);
+        drain_events();
+        app.retry_button.clicked();
+        drain_events();
+        select_account(&app, "u-alpha");
+        assert_eq!(app.username_entries[&DeviceId::Unnamed].text().as_str(), "");
+        app.apply_button.clicked();
+        drain_events();
+        let dialog = app.confirm_dialog().expect("cleared confirmation");
+        let mut texts = Vec::new();
+        collect_label_texts(dialog.upcast_ref::<gtk::Widget>(), &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Windows (.77) — 192.168.1.77 (SSH; default user)"));
+        assert!(!joined.contains("stramonium"));
+        dialog.response(gtk::ResponseType::Cancel);
+        drain_events();
+        assert_eq!(app.username_entries[&DeviceId::Unnamed].text().as_str(), "");
+        assert_eq!(dispatch.call_count(), 0);
+    });
+}
+
 fn grid_text(grid: &gtk::Grid, column: i32, row: i32) -> String {
     grid.child_at(column, row)
         .and_then(|widget| widget.downcast::<gtk::Label>().ok())
@@ -2736,7 +2984,11 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
                 };
                 assert!(!command.contains(TOKENS[0].1));
                 assert!(!command.contains("192.168.1.60"));
-                assert!(call.username.is_none());
+                if call.address == "192.168.1.77" {
+                    assert_eq!(call.username.as_deref(), Some("stramonium"));
+                } else {
+                    assert!(call.username.is_none());
+                }
                 assert!(!String::from_utf8_lossy(&call.payload).contains("192.168.1.60"));
                 assert!(!String::from_utf8_lossy(&call.payload).contains(TOKENS[1].1));
             }

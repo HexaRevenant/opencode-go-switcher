@@ -51,6 +51,7 @@ const ADD_MISSING_NAME_PROMPT: &str = "Enter a name for the new account.";
 const ADD_MISSING_TOKEN_PROMPT: &str = "Enter the OpenCode Go token for the new account.";
 const ADD_MISSING_BOTH_PROMPT: &str = "Enter a name and token for the new account.";
 const UPDATE_BLOCKED_BY_ADD_FORM: &str = "Update selected token is disabled while New account name has text. Click Add account to create the new account, or clear New account name to update the selected account.";
+const WINDOWS_77_USERNAME_PREFILL: &str = "stramonium";
 
 pub trait Dispatcher: Send + Sync {
     fn dispatch(
@@ -542,6 +543,9 @@ fn build_widgets() -> Widgets {
         let username = gtk::Entry::new();
         username.set_placeholder_text(Some("SSH user (optional)"));
         username.set_width_chars(15);
+        if device.id == DeviceId::Unnamed {
+            username.set_text(WINDOWS_77_USERNAME_PREFILL);
+        }
         accessible(
             &username,
             &format!("SSH username override for {}", device.label),
@@ -2068,13 +2072,14 @@ fn start_dispatch(
     ids: Vec<DeviceId>,
     usernames: BTreeMap<String, String>,
 ) {
+    let username_snapshot = selected_usernames(widgets, &DeviceId::ALL);
     let (dispatch, run_id) = {
         let mut state = shared.borrow_mut();
         state.running = true;
         state.dispatch_count = ids.len();
         state.selection_snapshot = ids.clone();
         state.account_snapshot = slot;
-        state.usernames_snapshot = usernames.clone();
+        state.usernames_snapshot = username_snapshot;
         state.run_id = state.run_id.wrapping_add(1);
         (Arc::clone(&state.dispatch), state.run_id)
     };

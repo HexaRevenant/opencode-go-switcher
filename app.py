@@ -22,6 +22,7 @@ DESCRIPTION = (
     "La aplicación enviará la clave elegida por SSH a los equipos "
     "seleccionados. Requiere confiar en cada destino."
 )
+WINDOWS_77_USERNAME_PREFILL = "stramonium"
 RESTART_ACTION = (
     "After applying, restart Pi, Gentle Shell, Hermes, Token Bar, and "
     "OpenCode, including any Hermes gateway, or open a new session, so "
@@ -334,6 +335,8 @@ class SwitcherApp:
             username = Gtk.Entry()
             username.set_placeholder_text("SSH user (optional)")
             username.set_width_chars(15)
+            if device["id"] == "unnamed":
+                username.set_text(WINDOWS_77_USERNAME_PREFILL)
             self._accessible(
                 username, f"SSH username override for {device['label']}"
             )
@@ -774,7 +777,9 @@ class SwitcherApp:
         self._dispatch_count = len(selected_ids)
         self._selection_snapshot = tuple(selected_ids)
         self._slot_snapshot = slot
-        self._usernames_snapshot = dict(usernames)
+        self._usernames_snapshot = self._selected_usernames(
+            [device["id"] for device in self.devices]
+        )
         self._remove_children(self.results_grid)
         self.result_summary.set_text(
             f"Updating {len(selected_ids)} selected device(s) with slot {slot}…"
