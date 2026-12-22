@@ -615,7 +615,8 @@ fn updated_clients() -> Clients {
         gentle_shell: updated.clone(),
         hermes: updated.clone(),
         token_bar: updated.clone(),
-        opencode: updated,
+        opencode: updated.clone(),
+        rune: updated,
     }
 }
 
@@ -626,7 +627,8 @@ fn skipped_clients(reason: Reason) -> Clients {
         gentle_shell: skipped.clone(),
         hermes: skipped.clone(),
         token_bar: skipped.clone(),
-        opencode: skipped,
+        opencode: skipped.clone(),
+        rune: skipped,
     }
 }
 
@@ -718,7 +720,8 @@ fn initial_window_shows_six_devices_empty_account_prompt_and_no_online_claims() 
         assert!(text.contains("over SSH"));
         assert!(text.contains("Legion"));
         assert!(text.contains("Token Bar"));
-        assert!(text.contains("Pi, Gentle Shell, Hermes, Token Bar, and OpenCode"));
+        assert!(text.contains("Rune"));
+        assert!(text.contains("Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune"));
         assert!(!text.contains("online"));
         assert!(!text.contains("offline"));
         assert!(!text.contains("sk-fake"));
@@ -1588,9 +1591,20 @@ fn primary_apply_footer_is_visible_focusable_and_outside_the_scroller() {
         let scroller =
             scroll_ancestor(app.device_checks[&DeviceId::Unnamed].upcast_ref::<gtk::Widget>())
                 .expect("device controls inside scroller");
+        let results_scroller = scroll_ancestor(app.results_grid.upcast_ref::<gtk::Widget>())
+            .expect("results inside horizontal scroller");
+        assert_ne!(results_scroller, scroller);
         assert_eq!(
-            scroll_ancestor(app.results_grid.upcast_ref::<gtk::Widget>()),
+            scroll_ancestor(results_scroller.clone().upcast_ref::<gtk::Widget>()),
             Some(scroller.clone())
+        );
+        assert_eq!(
+            results_scroller.policy(),
+            (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic)
+        );
+        assert!(
+            results_scroller.hadjustment().upper() > results_scroller.hadjustment().page_size(),
+            "sixth client column must be horizontally reachable"
         );
         for check in app.device_checks.values() {
             assert_eq!(
@@ -1842,6 +1856,8 @@ fn confirm_dialog_cancels_confirms_and_rejects_snapshot_changes() {
         assert!(joined.contains("alice"));
         assert!(!joined.contains("bob"));
         assert!(texts.contains(&DESCRIPTION.to_string()));
+        assert!(joined.contains("Rune"));
+        assert!(joined.to_lowercase().contains("open rune"));
         assert!(joined.contains("over SSH"));
         assert!(!joined.contains(TOKENS[0].1));
         assert!(!joined.contains(TOKENS[1].1));
@@ -2335,6 +2351,7 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             hermes: client(Status::Failed, Reason::CorruptEnv),
             token_bar: client(Status::Failed, Reason::CorruptJson),
             opencode: client(Status::Skipped, Reason::ProfileMissing),
+            rune: client(Status::Skipped, Reason::ProfileMissing),
         };
         let hexatron = device_result(
             DeviceId::Hexatron,
@@ -2362,6 +2379,7 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
                 hermes: client(Status::Skipped, Reason::ProfileMissing),
                 token_bar: client(Status::Skipped, Reason::ProfileMissing),
                 opencode: client(Status::Skipped, Reason::ProfileMissing),
+                rune: client(Status::Skipped, Reason::ProfileMissing),
             },
         );
         let dispatch = Arc::new(FakeDispatch::new(make_report(
@@ -2391,7 +2409,22 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             .text()
             .to_lowercase()
             .contains("not full success"));
-        let headers: Vec<String> = (0..7)
+        assert!(app
+            .result_detail
+            .text()
+            .to_lowercase()
+            .contains("open rune"));
+        let results_scroller = scroll_ancestor(app.results_grid.upcast_ref::<gtk::Widget>())
+            .expect("results scroller");
+        assert_eq!(
+            results_scroller.policy(),
+            (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic)
+        );
+        assert!(
+            results_scroller.hadjustment().upper() > results_scroller.hadjustment().page_size(),
+            "sixth client column must be horizontally reachable"
+        );
+        let headers: Vec<String> = (0..8)
             .map(|col| grid_text(&app.results_grid, col, 0))
             .collect();
         assert_eq!(
@@ -2403,10 +2436,11 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
                 "Hermes",
                 "Token Bar",
                 "OpenCode",
+                "Rune",
                 "Device result",
             ]
         );
-        let hexatron_row: Vec<String> = (0..7)
+        let hexatron_row: Vec<String> = (0..8)
             .map(|col| grid_text(&app.results_grid, col, 1))
             .collect();
         assert!(hexatron_row[0].contains("Hexatron"));
@@ -2415,20 +2449,21 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
         assert_eq!(hexatron_row[3], "Failed — corrupt .env");
         assert_eq!(hexatron_row[4], "Failed — corrupt JSON");
         assert_eq!(hexatron_row[5], "Skipped — profile missing");
-        assert_eq!(hexatron_row[6], "Partial — some clients skipped");
-        let windows_row: Vec<String> = (0..7)
+        assert_eq!(hexatron_row[6], "Skipped — profile missing");
+        assert_eq!(hexatron_row[7], "Partial — some clients skipped");
+        let windows_row: Vec<String> = (0..8)
             .map(|col| grid_text(&app.results_grid, col, 2))
             .collect();
-        for column in 1..6 {
+        for column in 1..7 {
             assert_eq!(windows_row[column], "Skipped — not attempted");
         }
-        assert_eq!(windows_row[6], "Failed — SSH failed");
-        let legion_row: Vec<String> = (0..7)
+        assert_eq!(windows_row[7], "Failed — SSH failed");
+        let legion_row: Vec<String> = (0..8)
             .map(|col| grid_text(&app.results_grid, col, 3))
             .collect();
         assert!(legion_row[0].contains("local update"));
-        assert_eq!(&legion_row[1..], &["Updated"; 6]);
-        let unnamed_row: Vec<String> = (0..7)
+        assert_eq!(&legion_row[1..], &["Updated"; 7]);
+        let unnamed_row: Vec<String> = (0..8)
             .map(|col| grid_text(&app.results_grid, col, 4))
             .collect();
         assert!(unnamed_row[0].contains("Windows (.77) — 192.168.1.77"));
@@ -2436,7 +2471,8 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
         assert_eq!(unnamed_row[2], "Skipped — linked Pi profile missing");
         assert_eq!(unnamed_row[4], "Skipped — profile missing");
         assert_eq!(unnamed_row[5], "Skipped — profile missing");
-        assert_eq!(unnamed_row[6], "No profiles found");
+        assert_eq!(unnamed_row[6], "Skipped — profile missing");
+        assert_eq!(unnamed_row[7], "No profiles found");
         let restart = app.result_restart.text().to_string();
         assert!(restart.contains(RESTART_ACTION));
         assert!(restart.to_lowercase().contains("restart"));
@@ -2459,6 +2495,7 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
             hermes: client(Status::Updated, Reason::Updated),
             token_bar: client(Status::Updated, Reason::Updated),
             opencode: client(Status::Updated, Reason::Updated),
+            rune: client(Status::Updated, Reason::Updated),
         };
         dispatch.set_report(make_report(
             FleetResult::Updated,
@@ -2485,7 +2522,7 @@ fn results_show_separate_clients_partial_ssh_failure_no_profiles_restart_and_cle
         assert!(app
             .result_detail
             .text()
-            .contains("Pi, Gentle Shell, Hermes, Token Bar, and OpenCode"));
+            .contains("Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune"));
     });
 }
 
@@ -2556,7 +2593,7 @@ fn dispatch_errors_invalid_input_failed_and_no_profiles_are_truthful_and_safe() 
         pump_until(|| !app.running(), "failed render");
         assert!(app.result_summary.text().contains("Failed"));
         assert!(!app.result_summary.text().contains("Complete"));
-        assert_eq!(grid_text(&app.results_grid, 6, 1), "Failed — SSH failed");
+        assert_eq!(grid_text(&app.results_grid, 7, 1), "Failed — SSH failed");
 
         dispatch.set_report(make_report(
             FleetResult::NoProfiles,
@@ -2937,7 +2974,13 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
         assert!(!joined.contains("192.168.1.60"));
         dialog.response(gtk::ResponseType::Ok);
         pump_until(|| !app.running(), "real fleet Alpha full dispatch");
-        assert!(app.result_summary.text().contains("Complete"));
+        assert!(app.result_summary.text().contains("Partial"));
+        assert!(!app.result_summary.text().contains("Complete"));
+        assert!(app
+            .result_detail
+            .text()
+            .to_lowercase()
+            .contains("open rune"));
         let expected_device_cells = [
             "Hexatron — 192.168.1.31 — SSH at 192.168.1.31",
             "Windows — 192.168.1.42 — SSH at 192.168.1.42",
@@ -2949,12 +2992,20 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
         let assert_six_updated = || {
             for (row, expected) in expected_device_cells.iter().enumerate() {
                 assert_eq!(grid_text(&app.results_grid, 0, row as i32 + 1), *expected);
-                for column in 1..7 {
+                for column in 1..6 {
                     assert_eq!(
                         grid_text(&app.results_grid, column, row as i32 + 1),
                         "Updated"
                     );
                 }
+                assert_eq!(
+                    grid_text(&app.results_grid, 6, row as i32 + 1),
+                    "Skipped — profile missing"
+                );
+                assert_eq!(
+                    grid_text(&app.results_grid, 7, row as i32 + 1),
+                    "Partial — some clients skipped"
+                );
             }
         };
         assert_six_updated();
@@ -3045,7 +3096,8 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
         }
         dialog.response(gtk::ResponseType::Ok);
         pump_until(|| !app.running(), "real fleet Bravo full dispatch");
-        assert!(app.result_summary.text().contains("Complete"));
+        assert!(app.result_summary.text().contains("Partial"));
+        assert!(!app.result_summary.text().contains("Complete"));
         assert_six_updated();
         assert_eq!(ssh.lock().unwrap().calls.len(), 10);
         assert_all_homes(TOKENS[1].1);
@@ -3071,7 +3123,8 @@ fn integrated_rust_fleet_updates_six_synthetic_homes_and_switches_alpha_to_bravo
         assert!(!joined.contains("MacBook Neo"));
         dialog.response(gtk::ResponseType::Ok);
         pump_until(|| !app.running(), "real fleet subset dispatch");
-        assert!(app.result_summary.text().contains("Complete"));
+        assert!(app.result_summary.text().contains("Partial"));
+        assert!(!app.result_summary.text().contains("Complete"));
         let windows_home = ssh.lock().unwrap().homes["192.168.1.42"].clone();
         for home in [windows_home.clone(), local_home.clone()] {
             let (pi, gentle, hermes, token_bar, opencode) = key_for(&home);

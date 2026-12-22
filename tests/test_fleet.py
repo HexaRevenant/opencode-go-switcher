@@ -24,8 +24,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ROOT / "fleet.py"
 RECEIVER = ROOT / "receiver.py"
-SCHEMA = "opencode-go-switcher.fleet.v2"
-CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
+SCHEMA = "opencode-go-switcher.fleet.v3"
+CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode", "rune")
 ALL_IDS = (
     "hexatron",
     "windows",
@@ -645,25 +645,28 @@ class FleetTest(unittest.TestCase):
         )
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
-        self.assertEqual(report["result"], "updated")
-        self.assertEqual(report["exit_code"], 0)
-        self.assertTrue(report["ok"])
+        self.assertEqual(report["result"], "partial")
+        self.assertEqual(report["exit_code"], 4)
+        self.assertFalse(report["ok"])
         self.assertEqual(len(report["devices"]), 6)
         self.assertEqual(
             [d["id"] for d in report["devices"]],
             list(ALL_IDS),
         )
         for device in report["devices"]:
-            self.assertEqual(device["result"], "updated")
-            self.assertEqual(device["reason"], "updated")
+            self.assertEqual(device["result"], "partial")
+            self.assertEqual(device["reason"], "client_skipped")
             self.assertEqual(
                 device["transport"],
                 "local" if device["id"] == "legion" else "ssh",
             )
-            for client in device["clients"].values():
-                self.assertEqual(
-                    client, {"status": "updated", "reason": "updated"}
+            for name, client in device["clients"].items():
+                expected = (
+                    {"status": "skipped", "reason": "profile_missing"}
+                    if name == "rune"
+                    else {"status": "updated", "reason": "updated"}
                 )
+                self.assertEqual(client, expected)
         self.assertEqual(report["devices"][4]["label"], "Windows (.77)")
         self.assertEqual(report["devices"][4]["address"], "192.168.1.77")
         self.assertEqual(report["devices"][5]["id"], "macbook-neo")
@@ -827,14 +830,23 @@ class FleetTest(unittest.TestCase):
         )
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         self.assertEqual(len(report["devices"]), 1)
         device = report["devices"][0]
         self.assertEqual(device["id"], "unnamed")
         self.assertEqual(device["label"], "Windows (.77)")
         self.assertEqual(device["address"], "192.168.1.77")
-        for client in device["clients"].values():
-            self.assertEqual(client, {"status": "updated", "reason": "updated"})
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        self.assertEqual(
+            device["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        for name in ("pi", "gentle_shell", "hermes", "token_bar", "opencode"):
+            self.assertEqual(
+                device["clients"][name],
+                {"status": "updated", "reason": "updated"},
+            )
         assert_clients(homes["192.168.1.77"], token_77)
         assert_other_devices_untouched()
         calls = self.ssh_calls()
@@ -855,14 +867,23 @@ class FleetTest(unittest.TestCase):
         )
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         self.assertEqual(len(report["devices"]), 1)
         device = report["devices"][0]
         self.assertEqual(device["id"], "macbook-neo")
         self.assertEqual(device["label"], "MacBook Neo")
         self.assertEqual(device["address"], "192.168.1.97")
-        for client in device["clients"].values():
-            self.assertEqual(client, {"status": "updated", "reason": "updated"})
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        self.assertEqual(
+            device["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        for name in ("pi", "gentle_shell", "hermes", "token_bar", "opencode"):
+            self.assertEqual(
+                device["clients"][name],
+                {"status": "updated", "reason": "updated"},
+            )
         assert_clients(homes["192.168.1.97"], token_97)
         self.assertEqual(
             self.read_pi_key(homes["192.168.1.77"])["opencode-go"]["key"],
@@ -887,7 +908,7 @@ class FleetTest(unittest.TestCase):
         )
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         self.assertEqual(
             [d["id"] for d in report["devices"]],
             ["unnamed", "macbook-neo"],
@@ -930,7 +951,7 @@ class FleetTest(unittest.TestCase):
             selection=["hexatron", "192.168.1.31", "hexatron"],
             local_addresses=(),
         )
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         self.assertEqual([d["id"] for d in report["devices"]], ["hexatron"])
         self.assertEqual(len(self.ssh_calls()), 1)
         self.assertEqual(len([c for c in self.ssh_calls() if c["kind"] == "dispatch"]), 1)
@@ -953,7 +974,7 @@ class FleetTest(unittest.TestCase):
             selection=["windows", "192.168.1.42"],
             local_addresses=(),
         )
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         self.assertEqual([d["id"] for d in report["devices"]], ["windows"])
         self.assertEqual(
             self.read_pi_key(self.hosts["192.168.1.42"])["opencode-go"]["key"],
@@ -974,7 +995,7 @@ class FleetTest(unittest.TestCase):
             selection="192.168.1.42",
             local_addresses=(),
         )
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         self.assertEqual(
             self.read_pi_key(self.hosts["192.168.1.42"])["opencode-go"]["key"],
             token_a,
@@ -998,15 +1019,23 @@ class FleetTest(unittest.TestCase):
         )
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         self.assertEqual(len(report["devices"]), 1)
         device = report["devices"][0]
         self.assertEqual(device["id"], "legion")
         self.assertEqual(device["address"], "192.168.1.149")
         self.assertEqual(device["transport"], "local")
-        self.assertEqual(device["result"], "updated")
-        for client in device["clients"].values():
-            self.assertEqual(client, {"status": "updated", "reason": "updated"})
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        self.assertEqual(
+            device["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        for name in ("pi", "gentle_shell", "hermes", "token_bar", "opencode"):
+            self.assertEqual(
+                device["clients"][name],
+                {"status": "updated", "reason": "updated"},
+            )
         self.assertEqual(self.ssh_calls(), [])
         self.assertEqual(
             self.read_pi_key(self.local_home)["opencode-go"]["key"], token_a
@@ -1038,7 +1067,7 @@ class FleetTest(unittest.TestCase):
             local_home=self.local_home,
             local_addresses=("192.168.1.31",),
         )
-        self.assertEqual(report["result"], "updated")
+        self.assertEqual(report["result"], "partial")
         device = report["devices"][0]
         self.assertEqual(device["transport"], "ssh")
         self.assertEqual(device["address"], "192.168.1.149")
@@ -1071,17 +1100,25 @@ class FleetTest(unittest.TestCase):
         )
         self.assert_report_shape(report)
         self.assertEqual((out, err), ("", ""))
-        self.assertEqual(report["result"], "updated")
-        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(report["result"], "partial")
+        self.assertEqual(report["exit_code"], 4)
         self.assertEqual(len(report["devices"]), 1)
         device = report["devices"][0]
         self.assertEqual(device["id"], "unnamed")
         self.assertEqual(device["label"], "Windows (.77)")
         self.assertEqual(device["address"], "192.168.1.77")
         self.assertEqual(device["transport"], "ssh")
-        self.assertEqual(device["result"], "updated")
-        for client in device["clients"].values():
-            self.assertEqual(client, {"status": "updated", "reason": "updated"})
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        self.assertEqual(
+            device["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        for name in ("pi", "gentle_shell", "hermes", "token_bar", "opencode"):
+            self.assertEqual(
+                device["clients"][name],
+                {"status": "updated", "reason": "updated"},
+            )
         self.assertEqual(self.read_pi_key(home)["opencode-go"]["key"], token)
         self.assertEqual(
             self.read_gentle_key(home)["opencode-go"]["key"], token
@@ -1228,7 +1265,7 @@ class FleetTest(unittest.TestCase):
             for name in CLIENTS
         }
         injected_reason = {
-            "schema": "opencode-go-switcher.receiver.v2",
+            "schema": "opencode-go-switcher.receiver.v3",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1241,7 +1278,7 @@ class FleetTest(unittest.TestCase):
             },
         }
         extra_field = {
-            "schema": "opencode-go-switcher.receiver.v2",
+            "schema": "opencode-go-switcher.receiver.v3",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1249,7 +1286,7 @@ class FleetTest(unittest.TestCase):
             "extra": "HOSTILE_MARKER {token}",
         }
         bad_status = {
-            "schema": "opencode-go-switcher.receiver.v2",
+            "schema": "opencode-go-switcher.receiver.v3",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1259,7 +1296,7 @@ class FleetTest(unittest.TestCase):
             },
         }
         bad_result = {
-            "schema": "opencode-go-switcher.receiver.v2",
+            "schema": "opencode-go-switcher.receiver.v3",
             "ok": True,
             "result": [],
             "exit_code": 0,
@@ -1273,7 +1310,7 @@ class FleetTest(unittest.TestCase):
             "clients": valid_clients,
         }
         missing_new_client = {
-            "schema": "opencode-go-switcher.receiver.v2",
+            "schema": "opencode-go-switcher.receiver.v3",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1284,7 +1321,7 @@ class FleetTest(unittest.TestCase):
             },
         }
         extra_client = {
-            "schema": "opencode-go-switcher.receiver.v2",
+            "schema": "opencode-go-switcher.receiver.v3",
             "ok": True,
             "result": "updated",
             "exit_code": 0,
@@ -1307,7 +1344,7 @@ class FleetTest(unittest.TestCase):
                 4,
                 json.dumps(
                     {
-                        "schema": "opencode-go-switcher.receiver.v2",
+                        "schema": "opencode-go-switcher.receiver.v3",
                         "ok": True,
                         "result": "updated",
                         "exit_code": 0,
@@ -1380,6 +1417,10 @@ class FleetTest(unittest.TestCase):
                     "status": "updated",
                     "reason": "updated",
                 },
+                "rune": {
+                    "status": "skipped",
+                    "reason": "profile_missing",
+                },
             },
         )
         self.assertEqual(
@@ -1412,6 +1453,10 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(device["clients"]["hermes"]["status"], "updated")
         self.assertEqual(device["clients"]["token_bar"]["status"], "updated")
         self.assertEqual(device["clients"]["opencode"]["status"], "updated")
+        self.assertEqual(
+            device["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
         self.assert_new_clients(win_home, token)
 
         report, _, _ = self.call_dispatch(
@@ -1468,6 +1513,10 @@ class FleetTest(unittest.TestCase):
                     "status": "updated",
                     "reason": "updated",
                 },
+                "rune": {
+                    "status": "skipped",
+                    "reason": "profile_missing",
+                },
             },
         )
         self.assertEqual(
@@ -1506,7 +1555,7 @@ class FleetTest(unittest.TestCase):
                 device["clients"][client],
                 {"status": "updated", "reason": "updated"},
             )
-        for client in ("token_bar", "opencode"):
+        for client in ("token_bar", "opencode", "rune"):
             self.assertEqual(
                 device["clients"][client],
                 {"status": "skipped", "reason": "profile_missing"},
@@ -1541,7 +1590,17 @@ class FleetTest(unittest.TestCase):
         self.assertFalse(report["ok"])
         hex_device, mac_device = report["devices"]
         self.assertEqual(hex_device["id"], "hexatron")
-        self.assertEqual(hex_device["result"], "updated")
+        self.assertEqual(hex_device["result"], "partial")
+        self.assertEqual(hex_device["reason"], "client_skipped")
+        self.assertEqual(
+            hex_device["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        for client in ("pi", "gentle_shell", "hermes", "token_bar", "opencode"):
+            self.assertEqual(
+                hex_device["clients"][client],
+                {"status": "updated", "reason": "updated"},
+            )
         self.assertEqual(mac_device["id"], "mac-mini")
         self.assertEqual(mac_device["result"], "failed")
         self.assertEqual(mac_device["reason"], "ssh_failed")

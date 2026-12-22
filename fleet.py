@@ -15,10 +15,10 @@ import socket
 import subprocess
 
 
-SCHEMA = "opencode-go-switcher.fleet.v2"
-RECEIVER_SCHEMA = "opencode-go-switcher.receiver.v2"
+SCHEMA = "opencode-go-switcher.fleet.v3"
+RECEIVER_SCHEMA = "opencode-go-switcher.receiver.v3"
 RECEIVER_PATH = Path(__file__).resolve().with_name("receiver.py")
-CLIENT_NAMES = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
+CLIENT_NAMES = ("pi", "gentle_shell", "hermes", "token_bar", "opencode", "rune")
 EXIT_CODES = {
     "updated": 0,
     "failed": 1,
@@ -48,6 +48,33 @@ CLIENT_REASONS = frozenset(
         "file_too_large",
         "internal_error",
     }
+)
+RUNE_REASONS = frozenset(
+    {
+        "updated",
+        "profile_missing",
+        "not_attempted",
+        "unsupported_override",
+        "corrupt_json",
+        "symlink_refused",
+        "not_a_directory",
+        "not_regular_file",
+        "file_too_large",
+        "read_failed",
+        "internal_error",
+        "invalid_service_registration",
+        "unsafe_service_registration",
+        "service_unavailable",
+        "service_mismatch",
+        "service_protocol_error",
+        "credential_rejected",
+        "credential_conflict",
+        "activation_failed",
+        "credential_unverified",
+    }
+)
+_SKIPPED_REASONS = frozenset(
+    {"profile_missing", "linked_to_missing_pi", "not_attempted"}
 )
 _DEVICES = (
     {
@@ -355,12 +382,25 @@ def _sanitize_report(data, returncode=None):
             return None, "invalid_response"
         status = client["status"]
         reason = client["reason"]
+        allowed = RUNE_REASONS if name == "rune" else CLIENT_REASONS
         if (
             not isinstance(status, str)
             or status not in _STATUSES
             or not isinstance(reason, str)
-            or reason not in CLIENT_REASONS
+            or reason not in allowed
         ):
+            return None, "invalid_response"
+        if status == "updated":
+            if reason != "updated" and not (
+                name == "gentle_shell" and reason == "shared_with_pi"
+            ):
+                return None, "invalid_response"
+        elif status == "skipped":
+            if reason not in _SKIPPED_REASONS:
+                return None, "invalid_response"
+            if reason == "linked_to_missing_pi" and name != "gentle_shell":
+                return None, "invalid_response"
+        elif reason == "updated" or reason == "shared_with_pi" or reason in _SKIPPED_REASONS:
             return None, "invalid_response"
         clients[name] = {"status": status, "reason": reason}
         statuses.append(status)

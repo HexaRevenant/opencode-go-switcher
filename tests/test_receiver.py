@@ -18,8 +18,52 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 RECEIVER = ROOT / "receiver.py"
-SCHEMA = "opencode-go-switcher.receiver.v2"
-CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
+SCHEMA = "opencode-go-switcher.receiver.v3"
+OLD_CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
+CLIENTS = OLD_CLIENTS + ("rune",)
+LEGACY_REASONS = {
+    "updated",
+    "shared_with_pi",
+    "profile_missing",
+    "linked_to_missing_pi",
+    "corrupt_json",
+    "corrupt_env",
+    "ambiguous_credential",
+    "ambiguous_env_key",
+    "symlink_refused",
+    "unsupported_custom_home",
+    "config_invalid",
+    "shared_profile_failed",
+    "not_attempted",
+    "read_failed",
+    "write_failed",
+    "not_a_directory",
+    "not_regular_file",
+    "file_too_large",
+    "internal_error",
+}
+RUNE_REASONS = {
+    "updated",
+    "profile_missing",
+    "not_attempted",
+    "unsupported_override",
+    "corrupt_json",
+    "symlink_refused",
+    "not_a_directory",
+    "not_regular_file",
+    "file_too_large",
+    "read_failed",
+    "internal_error",
+    "invalid_service_registration",
+    "unsafe_service_registration",
+    "service_unavailable",
+    "service_mismatch",
+    "service_protocol_error",
+    "credential_rejected",
+    "credential_conflict",
+    "activation_failed",
+    "credential_unverified",
+}
 
 
 def _tree_state(root):
@@ -100,33 +144,29 @@ class ReceiverTest(unittest.TestCase):
         )
         self.assertEqual(report["schema"], SCHEMA)
         self.assertEqual(list(report["clients"].keys()), list(CLIENTS))
-        for client in report["clients"].values():
+        for name, client in report["clients"].items():
             self.assertEqual(set(client), {"status", "reason"})
             self.assertIn(client["status"], ("updated", "skipped", "failed"))
-            self.assertIn(
-                client["reason"],
-                (
-                    "updated",
-                    "shared_with_pi",
-                    "profile_missing",
-                    "linked_to_missing_pi",
-                    "corrupt_json",
-                    "corrupt_env",
-                    "ambiguous_credential",
-                    "ambiguous_env_key",
-                    "symlink_refused",
-                    "unsupported_custom_home",
-                    "config_invalid",
-                    "shared_profile_failed",
-                    "not_attempted",
-                    "read_failed",
-                    "write_failed",
-                    "not_a_directory",
-                    "not_regular_file",
-                    "file_too_large",
-                    "internal_error",
-                ),
-            )
+            allowed = RUNE_REASONS if name == "rune" else LEGACY_REASONS
+            self.assertIn(client["reason"], allowed)
+            if client["status"] == "updated":
+                self.assertIn(
+                    client["reason"],
+                    {"updated"} if name != "gentle_shell"
+                    else {"updated", "shared_with_pi"},
+                )
+            elif client["status"] == "skipped":
+                self.assertIn(
+                    client["reason"],
+                    {"profile_missing", "not_attempted"}
+                    | ({"linked_to_missing_pi"} if name == "gentle_shell" else set()),
+                )
+            else:
+                self.assertNotIn(
+                    client["reason"],
+                    {"updated", "shared_with_pi", "profile_missing",
+                     "linked_to_missing_pi", "not_attempted"},
+                )
         self.assertEqual(report["ok"], report["result"] == "updated")
         self.assertEqual(report["exit_code"], proc.returncode)
         if expected_exit is not None:
@@ -288,10 +328,14 @@ class ReceiverTest(unittest.TestCase):
 
         self.assertEqual(report["result"], "updated")
         self.assertTrue(report["ok"])
-        for client in CLIENTS:
+        for client in OLD_CLIENTS:
             self.assertEqual(
                 report["clients"][client], {"status": "updated", "reason": "updated"}
             )
+        self.assertEqual(
+            report["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
         self.assertNotIn(new_b.encode("ascii"), proc.stdout + proc.stderr)
         self.assertNotIn(old_a.encode("ascii"), proc.stdout + proc.stderr)
         self.assertNotIn(str(self.home).encode("utf-8"), proc.stdout + proc.stderr)
@@ -402,10 +446,14 @@ class ReceiverTest(unittest.TestCase):
         report = self.parse_report(proc, expected_exit=0)
 
         self.assertEqual(report["result"], "updated")
-        for client in CLIENTS:
+        for client in OLD_CLIENTS:
             self.assertEqual(
                 report["clients"][client], {"status": "updated", "reason": "updated"}
             )
+        self.assertEqual(
+            report["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
         self.assertEqual(
             self.read_json(pi_auth)["opencode-go"],
             {"type": "api_key", "key": token},
@@ -525,7 +573,7 @@ class ReceiverTest(unittest.TestCase):
             report["clients"]["hermes"],
             {"status": "skipped", "reason": "profile_missing"},
         )
-        for client in ("token_bar", "opencode"):
+        for client in ("token_bar", "opencode", "rune"):
             self.assertEqual(
                 report["clients"][client],
                 {"status": "skipped", "reason": "profile_missing"},
@@ -837,6 +885,10 @@ class ReceiverTest(unittest.TestCase):
                 report["clients"][client],
                 {"status": "updated", "reason": "updated"},
             )
+        self.assertEqual(
+            report["clients"]["rune"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
         self.assertEqual(
             self.read_json(self.token_bar_credentials()),
             {"opencodeGoKey": token_a},

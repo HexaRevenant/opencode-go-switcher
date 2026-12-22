@@ -48,7 +48,7 @@ ALL_IDS = [
     "unnamed",
     "macbook-neo",
 ]
-CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode")
+CLIENTS = ("pi", "gentle_shell", "hermes", "token_bar", "opencode", "rune")
 TOKENS = {"A": "sk-fake-slot-A", "B": "sk-fake-slot-B"}
 INVENTORY = {
     "hexatron": ("Hexatron", ["192.168.1.31"]),
@@ -72,6 +72,15 @@ def collect_label_texts(widget):
 
     visit(widget)
     return texts
+
+
+def scroll_ancestor(widget):
+    parent = widget.get_parent()
+    while parent is not None:
+        if isinstance(parent, Gtk.ScrolledWindow):
+            return parent
+        parent = parent.get_parent()
+    return None
 
 
 def drain_events():
@@ -178,6 +187,7 @@ def make_device(device_id, result="updated", reason=None, clients=None, transpor
                 "hermes": make_client("failed"),
                 "token_bar": make_client("skipped"),
                 "opencode": make_client("failed"),
+                "rune": make_client("skipped", "profile_missing"),
             }
         elif result == "failed":
             clients = {
@@ -204,7 +214,7 @@ def make_device(device_id, result="updated", reason=None, clients=None, transpor
 def make_report(result, devices):
     exit_codes = {"updated": 0, "failed": 1, "invalid_input": 2, "no_profiles": 3, "partial": 4}
     return {
-        "schema": "opencode-go-switcher.fleet.v2",
+        "schema": "opencode-go-switcher.fleet.v3",
         "ok": result == "updated",
         "result": result,
         "exit_code": exit_codes[result],
@@ -455,7 +465,8 @@ class AppTest(unittest.TestCase):
         self.assertNotIn("offline", joined.lower())
         self.assertNotIn("sk-fake", joined)
         self.assertIn("Token Bar", joined)
-        self.assertIn("Pi, Gentle Shell, Hermes, Token Bar, and OpenCode", joined)
+        self.assertIn("Rune", joined)
+        self.assertIn("Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune", joined)
         self.assertFalse(app.token_entry.get_visibility())
         self.assertEqual(set(app.slot_radios), {"A", "B"})
         self.assertEqual(app.slot_state_labels["A"].get_text(), "Empty")
@@ -530,7 +541,20 @@ class AppTest(unittest.TestCase):
         self.assertFalse(has_scroll_ancestor(app.feedback_label))
         scroller = scroll_ancestor(app.device_checks["unnamed"])
         self.assertIsNotNone(scroller)
-        self.assertIs(scroll_ancestor(app.results_grid), scroller)
+        results_scroller = scroll_ancestor(app.results_grid)
+        self.assertIsNotNone(results_scroller)
+        self.assertIsNot(results_scroller, scroller)
+        self.assertIs(scroll_ancestor(results_scroller), scroller)
+        self.assertEqual(
+            results_scroller.get_policy().hscrollbar_policy,
+            Gtk.PolicyType.AUTOMATIC,
+        )
+        adjustment = results_scroller.get_hadjustment()
+        self.assertGreater(
+            adjustment.get_upper(),
+            adjustment.get_page_size(),
+            "sixth client column must be horizontally reachable",
+        )
         for device_check in app.device_checks.values():
             self.assertIs(scroll_ancestor(device_check), scroller)
         policy = scroller.get_policy()
@@ -722,6 +746,8 @@ class AppTest(unittest.TestCase):
         self.assertIn("alice", joined)
         self.assertNotIn("bob", joined)
         self.assertIn(DESCRIPTION, texts)
+        self.assertIn("Rune", joined)
+        self.assertIn("open rune", joined.lower())
         self.assertIn("over SSH", joined)
         self.assertNotIn(TOKENS["A"], joined)
         self.assertNotIn(TOKENS["B"], joined)
@@ -855,6 +881,7 @@ class AppTest(unittest.TestCase):
                     "hermes": make_client("failed", "corrupt_env"),
                     "token_bar": make_client("failed", "corrupt_json"),
                     "opencode": make_client("skipped", "profile_missing"),
+                    "rune": make_client("skipped", "profile_missing"),
                 },
             ),
             make_device("windows", result="failed", reason="ssh_failed"),
@@ -874,6 +901,7 @@ class AppTest(unittest.TestCase):
                     "hermes": make_client("skipped", "profile_missing"),
                     "token_bar": make_client("skipped", "profile_missing"),
                     "opencode": make_client("skipped", "profile_missing"),
+                    "rune": make_client("skipped", "profile_missing"),
                 },
                 address="192.168.1.77",
             ),
@@ -892,9 +920,22 @@ class AppTest(unittest.TestCase):
         self.assertNotIn("Complete", summary)
         self.assertNotIn("all selected clients updated", summary.lower())
         self.assertIn("not full success", app.result_detail.get_text().lower())
+        self.assertIn("open rune", app.result_detail.get_text().lower())
+        results_scroller = scroll_ancestor(app.results_grid)
+        self.assertIsNotNone(results_scroller)
+        self.assertEqual(
+            results_scroller.get_policy(),
+            (Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC),
+        )
+        adjustment = results_scroller.get_hadjustment()
+        self.assertGreater(
+            adjustment.get_upper(),
+            adjustment.get_page_size(),
+            "sixth client column must be horizontally reachable",
+        )
         headers = [
             app.results_grid.get_child_at(column, 0).get_text()
-            for column in range(7)
+            for column in range(8)
         ]
         self.assertEqual(
             headers,
@@ -905,12 +946,13 @@ class AppTest(unittest.TestCase):
                 "Hermes",
                 "Token Bar",
                 "OpenCode",
+                "Rune",
                 "Device result",
             ],
         )
         hexatron = [
             app.results_grid.get_child_at(column, 1).get_text()
-            for column in range(7)
+            for column in range(8)
         ]
         self.assertIn("Hexatron", hexatron[0])
         self.assertEqual(hexatron[1], "Updated")
@@ -918,35 +960,38 @@ class AppTest(unittest.TestCase):
         self.assertEqual(hexatron[3], "Failed — corrupt .env")
         self.assertEqual(hexatron[4], "Failed — corrupt JSON")
         self.assertEqual(hexatron[5], "Skipped — profile missing")
-        self.assertEqual(hexatron[6], "Partial — some clients skipped")
+        self.assertEqual(hexatron[6], "Skipped — profile missing")
+        self.assertEqual(hexatron[7], "Partial — some clients skipped")
         windows = [
             app.results_grid.get_child_at(column, 2).get_text()
-            for column in range(7)
+            for column in range(8)
         ]
-        for column in range(1, 6):
+        for column in range(1, 7):
             self.assertEqual(windows[column], "Skipped — not attempted")
-        self.assertEqual(windows[6], "Failed — SSH failed")
+        self.assertEqual(windows[7], "Failed — SSH failed")
         legion = [
             app.results_grid.get_child_at(column, 3).get_text()
-            for column in range(7)
+            for column in range(8)
         ]
         self.assertIn("local update", legion[0])
-        self.assertEqual(legion[1:], ["Updated"] * 6)
+        self.assertEqual(legion[1:], ["Updated"] * 7)
         unnamed = [
             app.results_grid.get_child_at(column, 4).get_text()
-            for column in range(7)
+            for column in range(8)
         ]
         self.assertIn("Windows (.77) — 192.168.1.77", unnamed[0])
         self.assertNotIn("192.168.1.60", unnamed[0])
         self.assertEqual(unnamed[2], "Skipped — linked Pi profile missing")
         self.assertEqual(unnamed[4], "Skipped — profile missing")
         self.assertEqual(unnamed[5], "Skipped — profile missing")
-        self.assertEqual(unnamed[6], "No profiles found")
+        self.assertEqual(unnamed[6], "Skipped — profile missing")
+        self.assertEqual(unnamed[7], "No profiles found")
         restart = app.result_restart.get_text()
         self.assertIn("restart", restart.lower())
         self.assertIn("Hermes gateway", restart)
         self.assertIn("Token Bar", restart)
         self.assertIn("OpenCode", restart)
+        self.assertIn("Rune", restart)
         self.assertIn("new session", restart.lower())
         all_text = "\n".join(self.window_texts(app))
         self.assertNotIn("online", all_text.lower())
@@ -973,7 +1018,7 @@ class AppTest(unittest.TestCase):
         drain_events()
         app.confirm_dialog.response(Gtk.ResponseType.OK)
         pump_until(self, lambda: not app.running, "obsolete reason render")
-        cell = app.results_grid.get_child_at(6, 1).get_text()
+        cell = app.results_grid.get_child_at(7, 1).get_text()
         self.assertEqual(cell, "Failed — unknown reason")
         self.assertNotIn("preflight", "\n".join(self.window_texts(app)).lower())
 
@@ -1027,7 +1072,7 @@ class AppTest(unittest.TestCase):
             self.assertNotIn("Complete", app.result_summary.get_text())
             self.assertIn(
                 "Failed — SSH failed",
-                app.results_grid.get_child_at(6, 1).get_text(),
+                app.results_grid.get_child_at(7, 1).get_text(),
             )
             dispatch.report = {
                 "result": ["hostile"],
@@ -1399,11 +1444,19 @@ class AppTest(unittest.TestCase):
                 expected_device_cells,
             )
             for row in range(1, 7):
-                for column in range(1, 7):
+                for column in range(1, 6):
                     self.assertEqual(
                         app.results_grid.get_child_at(column, row).get_text(),
                         "Updated",
                     )
+                self.assertEqual(
+                    app.results_grid.get_child_at(6, row).get_text(),
+                    "Skipped — profile missing",
+                )
+                self.assertEqual(
+                    app.results_grid.get_child_at(7, row).get_text(),
+                    "Partial — some clients skipped",
+                )
 
         with mock.patch.dict(
             os.environ,
@@ -1431,7 +1484,9 @@ class AppTest(unittest.TestCase):
             self.assertNotIn("192.168.1.60", dialog_text)
             app.confirm_dialog.response(Gtk.ResponseType.OK)
             pump_until(self, lambda: not app.running, "real fleet A full dispatch")
-            self.assertIn("Complete", app.result_summary.get_text())
+            self.assertIn("Partial", app.result_summary.get_text())
+            self.assertNotIn("Complete", app.result_summary.get_text())
+            self.assertIn("open rune", app.result_detail.get_text().lower())
             assert_six_updated(app)
             entries = load_entries()
             self.assertEqual(len(entries), 5)
@@ -1448,7 +1503,8 @@ class AppTest(unittest.TestCase):
                 self.assertIn(target, dialog_text)
             app.confirm_dialog.response(Gtk.ResponseType.OK)
             pump_until(self, lambda: not app.running, "real fleet B full dispatch")
-            self.assertIn("Complete", app.result_summary.get_text())
+            self.assertIn("Partial", app.result_summary.get_text())
+            self.assertNotIn("Complete", app.result_summary.get_text())
             assert_six_updated(app)
             entries = load_entries()
             self.assertEqual(len(entries), 10)
@@ -1470,7 +1526,8 @@ class AppTest(unittest.TestCase):
             self.assertNotIn("MacBook Neo", joined)
             app.confirm_dialog.response(Gtk.ResponseType.OK)
             pump_until(self, lambda: not app.running, "real fleet subset dispatch")
-            self.assertIn("Complete", app.result_summary.get_text())
+            self.assertIn("Partial", app.result_summary.get_text())
+            self.assertNotIn("Complete", app.result_summary.get_text())
             for home in (Path(homes["192.168.1.42"]), local_home):
                 pi_key, gentle_key, hermes, token_bar, opencode = key_for(home)
                 self.assertEqual(pi_key, TOKENS["A"])

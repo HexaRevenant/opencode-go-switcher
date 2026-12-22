@@ -24,8 +24,8 @@ DESCRIPTION = (
 )
 WINDOWS_77_USERNAME_PREFILL = "stramonium"
 RESTART_ACTION = (
-    "After applying, restart Pi, Gentle Shell, Hermes, Token Bar, and "
-    "OpenCode, including any Hermes gateway, or open a new session, so "
+    "After applying, restart Pi, Gentle Shell, Hermes, Token Bar, OpenCode, "
+    "and Rune, including any Hermes gateway, or open a new session, so "
     "they load the new credential."
 )
 SECRET_SCHEMA_NAME = "org.opencode-go-switcher.tokens"
@@ -75,6 +75,16 @@ REASON_TEXT = {
     "not_regular_file": "not a regular file",
     "file_too_large": "file too large",
     "internal_error": "internal error",
+    "unsupported_override": "unsupported override",
+    "invalid_service_registration": "invalid service registration",
+    "unsafe_service_registration": "unsafe service registration",
+    "service_unavailable": "service unavailable",
+    "service_mismatch": "service mismatch",
+    "service_protocol_error": "service protocol error",
+    "credential_rejected": "credential rejected",
+    "credential_conflict": "credential conflict",
+    "activation_failed": "activation failed",
+    "credential_unverified": "credential unverified",
     "client_skipped": "some clients skipped",
     "client_failed": "some clients failed",
     "no_profiles": "no profiles found",
@@ -86,7 +96,7 @@ REASON_TEXT = {
 RESULT_SUMMARIES = {
     "updated": (
         "Complete — all selected clients updated",
-        "Every selected device updated Pi, Gentle Shell, Hermes, Token Bar, and OpenCode.",
+        "Every selected device updated Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune.",
     ),
     "partial": (
         "Partial — some selected devices or clients were not updated",
@@ -230,7 +240,7 @@ class SwitcherApp:
         title.set_xalign(0.0)
         header.pack_start(title, False, False, 0)
         subtitle = self._label(
-            "Switch the OpenCode Go key for Pi, Gentle Shell, Hermes, Token Bar, and OpenCode."
+            "Switch the OpenCode Go key for Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune."
         )
         subtitle.set_valign(Gtk.Align.CENTER)
         header.pack_start(subtitle, True, True, 0)
@@ -356,6 +366,15 @@ class SwitcherApp:
             False,
             0,
         )
+        right_column.pack_start(
+            self._label(
+                "Rune updates require an installed, authenticated default local "
+                "Rune service; open Rune if it is needed."
+            ),
+            False,
+            False,
+            0,
+        )
         results_frame = Gtk.Frame(label="Results")
         results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         results_box.set_border_width(6)
@@ -366,7 +385,13 @@ class SwitcherApp:
         results_box.pack_start(self.result_detail, False, False, 0)
         self.results_grid = Gtk.Grid(column_spacing=10, row_spacing=4)
         self.results_grid.set_hexpand(True)
-        results_box.pack_start(self.results_grid, False, False, 0)
+        self.results_grid.set_size_request(760, -1)
+        self.results_scroller = Gtk.ScrolledWindow()
+        self.results_scroller.set_policy(
+            Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC
+        )
+        self.results_scroller.add(self.results_grid)
+        results_box.pack_start(self.results_scroller, False, False, 0)
         self.result_restart = self._label("")
         results_box.pack_start(self.result_restart, False, False, 0)
         right_column.pack_start(results_frame, False, False, 0)
@@ -725,6 +750,17 @@ class SwitcherApp:
         content.pack_start(self._label(DESCRIPTION), False, False, 0)
         content.pack_start(
             self._label(
+                "Clients updated: Pi, Gentle Shell, Hermes, Token Bar, OpenCode, "
+                "and Rune. Rune updates require an installed, authenticated "
+                "default local Rune service on each target; open Rune first if "
+                "it is not running."
+            ),
+            False,
+            False,
+            0,
+        )
+        content.pack_start(
+            self._label(
                 "This will send the saved credential for the chosen slot over SSH "
                 "to the selected remote machines; the local controller updates "
                 "locally. Nothing has been applied yet."
@@ -890,12 +926,13 @@ class SwitcherApp:
             return
         title, detail = RESULT_SUMMARIES[result]
         self.result_summary.set_text(f"Slot {slot} result: {title}")
-        self.result_detail.set_text(detail)
         devices = report.get("devices")
         if not isinstance(devices, list) or not devices:
             self.result_detail.set_text(detail + " No device results were returned.")
             self.result_restart.set_text("")
             return
+        hint = self._rune_hint(devices)
+        self.result_detail.set_text(detail + (" " + hint if hint else ""))
         headers = (
             "Device",
             "Pi",
@@ -903,6 +940,7 @@ class SwitcherApp:
             "Hermes",
             "Token Bar",
             "OpenCode",
+            "Rune",
             "Device result",
         )
         for column, text in enumerate(headers):
@@ -922,7 +960,7 @@ class SwitcherApp:
             if not isinstance(clients, dict):
                 clients = {}
             for column, key in enumerate(
-                ("pi", "gentle_shell", "hermes", "token_bar", "opencode"),
+                ("pi", "gentle_shell", "hermes", "token_bar", "opencode", "rune"),
                 start=1,
             ):
                 self.results_grid.attach(
@@ -939,13 +977,39 @@ class SwitcherApp:
                 self._label(
                     self._device_result_cell(device), max_width_chars=14
                 ),
-                6,
+                7,
                 row,
                 1,
                 1,
             )
         self.result_restart.set_text(RESTART_ACTION)
         self.results_grid.show_all()
+
+    @staticmethod
+    def _rune_hint(devices):
+        missing = unavailable = False
+        for device in devices:
+            clients = device.get("clients") if isinstance(device, dict) else None
+            rune = clients.get("rune") if isinstance(clients, dict) else None
+            if not isinstance(rune, dict):
+                continue
+            status = rune.get("status")
+            reason = rune.get("reason")
+            if status == "skipped" and reason == "profile_missing":
+                missing = True
+            elif status == "failed":
+                unavailable = True
+        if missing:
+            return (
+                "Rune profile missing: open Rune on the target device to "
+                "register its local service, then apply again."
+            )
+        if unavailable:
+            return (
+                "Rune service unavailable or rejected the update: open Rune "
+                "and check its registered local service, then apply again."
+            )
+        return ""
 
     def _on_destroy(self, _widget):
         self._destroyed = True

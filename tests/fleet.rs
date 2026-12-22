@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const EXPECTED_SCHEMA: &str = "opencode-go-switcher.fleet.v2";
+const EXPECTED_SCHEMA: &str = "opencode-go-switcher.fleet.v3";
 const POSIX_REMOTE: &str = r#"python3 -B -I -c 'import sys,io;d=sys.stdin.buffer.read();t,_,s=d.partition(b"\n");sys.stdin=type("_S",(),{"buffer":io.BytesIO(t+b"\n")});exec(compile(s,"receiver.py","exec"),{"__name__":"__main__","__file__":"receiver.py"})'"#;
 const WINDOWS_REMOTE: &str = r#"py -3 -B -I -c "import sys,io;d=sys.stdin.buffer.read();t,_,s=d.partition(b'\n');sys.stdin=type('_S',(),{'buffer':io.BytesIO(t+b'\n')});exec(compile(s,'receiver.py','exec'),{'__name__':'__main__','__file__':'receiver.py'})""#;
 const RECEIVER_BYTES: &[u8] = include_bytes!("../receiver.py");
-const UPDATED_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"updated","reason":"updated"}}}"#;
+const UPDATED_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v3","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"updated","reason":"updated"},"rune":{"status":"updated","reason":"updated"}}}"#;
 const ALL_ADDRESSES: [&str; 6] = [
     "192.168.1.31",
     "192.168.1.42",
@@ -248,6 +248,7 @@ fn assert_clients_updated(report: &FleetReport, index: usize) {
         &clients.hermes,
         &clients.token_bar,
         &clients.opencode,
+        &clients.rune,
     ] {
         assert_eq!(client.status, Status::Updated);
         assert_eq!(
@@ -255,6 +256,28 @@ fn assert_clients_updated(report: &FleetReport, index: usize) {
             opencode_go_switcher::receiver::Reason::Updated
         );
     }
+}
+
+fn assert_clients_updated_without_rune(report: &FleetReport, index: usize) {
+    let clients = &report.devices[index].clients;
+    for client in [
+        &clients.pi,
+        &clients.gentle_shell,
+        &clients.hermes,
+        &clients.token_bar,
+        &clients.opencode,
+    ] {
+        assert_eq!(client.status, Status::Updated);
+        assert_eq!(
+            client.reason,
+            opencode_go_switcher::receiver::Reason::Updated
+        );
+    }
+    assert_eq!(clients.rune.status, Status::Skipped);
+    assert_eq!(
+        clients.rune.reason,
+        opencode_go_switcher::receiver::Reason::ProfileMissing
+    );
 }
 
 fn assert_report_shape(report: &FleetReport) -> Value {
@@ -297,7 +320,14 @@ fn assert_report_shape(report: &FleetReport) -> Value {
             .collect();
         assert_eq!(
             client_keys,
-            ["pi", "gentle_shell", "hermes", "token_bar", "opencode"]
+            [
+                "pi",
+                "gentle_shell",
+                "hermes",
+                "token_bar",
+                "opencode",
+                "rune"
+            ]
         );
         for client in device_value["clients"].as_object().unwrap().values() {
             let mut keys: Vec<&str> = client
@@ -799,9 +829,9 @@ fn all_six_ab_dispatch_updates_every_client_once_and_isolates_legion() {
     let token_a = "sk-fabricated-token-A";
     let report_a = dispatch_with(token_a, &["all"], Some(&usernames), &options, &mut fake);
     let value = assert_report_shape(&report_a);
-    assert_eq!(report_a.result, FleetResult::Updated);
-    assert_eq!(report_a.exit_code, 0);
-    assert!(report_a.ok);
+    assert_eq!(report_a.result, FleetResult::Partial);
+    assert_eq!(report_a.exit_code, 4);
+    assert!(!report_a.ok);
     assert_eq!(report_a.devices.len(), 6);
     let ids: Vec<&str> = report_a
         .devices
@@ -820,9 +850,9 @@ fn all_six_ab_dispatch_updates_every_client_once_and_isolates_legion() {
         ]
     );
     for (index, device) in report_a.devices.iter().enumerate() {
-        assert_eq!(device.result, FleetResult::Updated);
-        assert_eq!(device.reason, DeviceReason::Updated);
-        assert!(device.ok);
+        assert_eq!(device.result, FleetResult::Partial);
+        assert_eq!(device.reason, DeviceReason::ClientSkipped);
+        assert!(!device.ok);
         assert_eq!(
             device.transport,
             if device.id == DeviceId::Legion {
@@ -831,7 +861,7 @@ fn all_six_ab_dispatch_updates_every_client_once_and_isolates_legion() {
                 Transport::Ssh
             }
         );
-        assert_clients_updated(&report_a, index);
+        assert_clients_updated_without_rune(&report_a, index);
     }
     assert_eq!(report_a.devices[4].label, "Windows (.77)");
     assert_eq!(report_a.devices[4].address, "192.168.1.77");
@@ -905,13 +935,13 @@ fn all_six_ab_dispatch_updates_every_client_once_and_isolates_legion() {
             .as_deref()
             .is_none_or(|user| !user.contains(token_a)));
     }
-    assert_eq!(value["result"], "updated");
+    assert_eq!(value["result"], "partial");
 
     let token_b = "sk-fabricated-token-B";
     let report_b = dispatch_with(token_b, &["all"], None, &options, &mut fake);
     assert_report_shape(&report_b);
-    assert_eq!(report_b.result, FleetResult::Updated);
-    assert_eq!(report_b.exit_code, 0);
+    assert_eq!(report_b.result, FleetResult::Partial);
+    assert_eq!(report_b.exit_code, 4);
     assert_no_secret(&report_b, &[token_b, "192.168.1.60"]);
     assert_all_clients(&local_home, token_b);
     for (address, home) in &homes {
@@ -954,7 +984,7 @@ fn subset_selection_deduplicates_and_keeps_unselected_devices_unchanged() {
         &mut fake,
     );
     assert_report_shape(&report);
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     assert_eq!(report.devices.len(), 1);
     assert_eq!(report.devices[0].id, DeviceId::Hexatron);
     assert_eq!(fake.calls.len(), 1);
@@ -971,7 +1001,7 @@ fn subset_selection_deduplicates_and_keeps_unselected_devices_unchanged() {
         &options,
         &mut fake,
     );
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     assert_eq!(report.devices.len(), 1);
     assert_eq!(report.devices[0].id, DeviceId::Windows);
     assert_eq!(fake.calls.len(), 2);
@@ -980,7 +1010,7 @@ fn subset_selection_deduplicates_and_keeps_unselected_devices_unchanged() {
     assert_eq!(pi_key(mac_home), "sk-old");
 
     let report = dispatch_with(token_a, &["192.168.1.42"], None, &options, &mut fake);
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     assert_eq!(fake.calls.len(), 3);
     assert_eq!(pi_key(windows_home), token_a);
     assert_eq!(pi_key(mac_home), "sk-old");
@@ -1027,14 +1057,16 @@ fn windows_77_and_macbook_neo_97_individual_and_together_with_own_usernames() {
         &mut fake,
     );
     assert_report_shape(&report);
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     assert_eq!(report.devices.len(), 1);
     let device = &report.devices[0];
     assert_eq!(device.id, DeviceId::Unnamed);
     assert_eq!(device.label, "Windows (.77)");
     assert_eq!(device.address, "192.168.1.77");
     assert_eq!(device.transport, Transport::Ssh);
-    assert_clients_updated(&report, 0);
+    assert_eq!(device.result, FleetResult::Partial);
+    assert_eq!(device.reason, DeviceReason::ClientSkipped);
+    assert_clients_updated_without_rune(&report, 0);
     assert_all_clients(&home_77, token_77);
     assert_eq!(fake.calls.len(), 1);
     let call = &fake.calls[0];
@@ -1059,13 +1091,15 @@ fn windows_77_and_macbook_neo_97_individual_and_together_with_own_usernames() {
         &options,
         &mut fake,
     );
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     assert_eq!(report.devices.len(), 1);
     let device = &report.devices[0];
     assert_eq!(device.id, DeviceId::MacBookNeo);
     assert_eq!(device.label, "MacBook Neo");
     assert_eq!(device.address, "192.168.1.97");
-    assert_clients_updated(&report, 0);
+    assert_eq!(device.result, FleetResult::Partial);
+    assert_eq!(device.reason, DeviceReason::ClientSkipped);
+    assert_clients_updated_without_rune(&report, 0);
     assert_all_clients(&home_97, token_97);
     assert_eq!(pi_key(&home_77), token_77);
     assert_eq!(fake.calls.len(), 2);
@@ -1090,7 +1124,7 @@ fn windows_77_and_macbook_neo_97_individual_and_together_with_own_usernames() {
         &options,
         &mut fake,
     );
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     let ids: Vec<DeviceId> = report.devices.iter().map(|device| device.id).collect();
     assert_eq!(ids, [DeviceId::Unnamed, DeviceId::MacBookNeo]);
     let addresses: Vec<&str> = report.devices.iter().map(|device| device.address).collect();
@@ -1141,14 +1175,15 @@ fn legion_updates_in_process_only_when_149_is_local() {
         &mut fake,
     );
     assert_report_shape(&report);
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     assert_eq!(report.devices.len(), 1);
     let device = &report.devices[0];
     assert_eq!(device.id, DeviceId::Legion);
     assert_eq!(device.address, "192.168.1.149");
     assert_eq!(device.transport, Transport::Local);
-    assert_eq!(device.reason, DeviceReason::Updated);
-    assert_clients_updated(&report, 0);
+    assert_eq!(device.result, FleetResult::Partial);
+    assert_eq!(device.reason, DeviceReason::ClientSkipped);
+    assert_clients_updated_without_rune(&report, 0);
     assert!(fake.calls.is_empty());
     assert_all_clients(&local_home, token_a);
     assert_eq!(pi_key(&remote_legion), "sk-old");
@@ -1161,7 +1196,7 @@ fn legion_updates_in_process_only_when_149_is_local() {
         local_addresses: Some(&["192.168.1.31".to_string()]),
     };
     let report = dispatch_with(token_b, &["legion"], None, &options_remote, &mut fake);
-    assert_eq!(report.result, FleetResult::Updated);
+    assert_eq!(report.result, FleetResult::Partial);
     let device = &report.devices[0];
     assert_eq!(device.transport, Transport::Ssh);
     assert_eq!(device.address, "192.168.1.149");
@@ -1263,6 +1298,7 @@ fn only_all_five_clients_updated_is_complete_and_partial_outcomes_are_typed() {
         &device.clients.hermes,
         &device.clients.token_bar,
         &device.clients.opencode,
+        &device.clients.rune,
     ] {
         assert_eq!(client.status, Status::Skipped);
         assert_eq!(
@@ -1290,6 +1326,11 @@ fn only_all_five_clients_updated_is_complete_and_partial_outcomes_are_typed() {
     assert_eq!(device.clients.token_bar.status, Status::Updated);
     assert_eq!(device.clients.opencode.status, Status::Updated);
     assert_eq!(device.clients.pi.status, Status::Skipped);
+    assert_eq!(device.clients.rune.status, Status::Skipped);
+    assert_eq!(
+        device.clients.rune.reason,
+        opencode_go_switcher::receiver::Reason::ProfileMissing
+    );
     assert!(hermes_env(&local_home).contains(token));
     assert!(!local_home.join(".pi").exists());
 
@@ -1345,6 +1386,7 @@ fn only_new_clients_or_missing_new_clients_never_full_success() {
         &device.clients.pi,
         &device.clients.gentle_shell,
         &device.clients.hermes,
+        &device.clients.rune,
     ] {
         assert_eq!(client.status, Status::Skipped);
         assert_eq!(
@@ -1413,6 +1455,11 @@ fn only_new_clients_or_missing_new_clients_never_full_success() {
             opencode_go_switcher::receiver::Reason::ProfileMissing
         );
     }
+    assert_eq!(device.clients.rune.status, Status::Skipped);
+    assert_eq!(
+        device.clients.rune.reason,
+        opencode_go_switcher::receiver::Reason::ProfileMissing
+    );
     assert!(!windows_home.join(".config").exists());
     assert!(!windows_home.join(".local").exists());
     assert_no_secret(&report, &[token]);
@@ -1466,9 +1513,10 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
         "hermes": {"status": "updated", "reason": "updated"},
         "token_bar": {"status": "updated", "reason": "updated"},
         "opencode": {"status": "updated", "reason": "updated"},
+        "rune": {"status": "updated", "reason": "updated"},
     });
     let injected_reason = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1478,10 +1526,11 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             "hermes": {"status": "updated", "reason": "updated"},
             "token_bar": {"status": "updated", "reason": "updated"},
             "opencode": {"status": "updated", "reason": "updated"},
+            "rune": {"status": "updated", "reason": "updated"},
         },
     });
     let extra_field = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1489,7 +1538,7 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
         "extra": format!("HOSTILE_MARKER {token}"),
     });
     let missing_client = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1499,7 +1548,7 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
         },
     });
     let missing_new_client = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1511,7 +1560,7 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
         },
     });
     let mut extra_client = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1528,8 +1577,21 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
         "exit_code": 0,
         "clients": valid_clients,
     });
-    let bad_status = json!({
+    let stale_v2 = json!({
         "schema": "opencode-go-switcher.receiver.v2",
+        "ok": true,
+        "result": "updated",
+        "exit_code": 0,
+        "clients": {
+            "pi": {"status": "updated", "reason": "updated"},
+            "gentle_shell": {"status": "updated", "reason": "updated"},
+            "hermes": {"status": "updated", "reason": "updated"},
+            "token_bar": {"status": "updated", "reason": "updated"},
+            "opencode": {"status": "updated", "reason": "updated"},
+        },
+    });
+    let bad_status = json!({
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": "updated",
         "exit_code": 0,
@@ -1539,24 +1601,25 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             "hermes": {"status": "updated", "reason": "updated"},
             "token_bar": {"status": "updated", "reason": "updated"},
             "opencode": {"status": "updated", "reason": "updated"},
+            "rune": {"status": "updated", "reason": "updated"},
         },
     });
     let bad_result = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": [],
         "exit_code": 0,
         "clients": valid_clients,
     });
     let inconsistent_ok = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": false,
         "result": "updated",
         "exit_code": 0,
         "clients": valid_clients,
     });
     let bad_exit_field = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": true,
         "result": "updated",
         "exit_code": 4,
@@ -1605,6 +1668,14 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             FakeReply::Raw {
                 exit_code: 0,
                 stdout: stale_v1.to_string().into_bytes(),
+            },
+            DeviceReason::InvalidResponse,
+        ),
+        (
+            "stale-v2",
+            FakeReply::Raw {
+                exit_code: 0,
+                stdout: stale_v2.to_string().into_bytes(),
             },
             DeviceReason::InvalidResponse,
         ),
@@ -1725,6 +1796,7 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
             &device.clients.hermes,
             &device.clients.token_bar,
             &device.clients.opencode,
+            &device.clients.rune,
         ] {
             assert_eq!(client.status, Status::Skipped, "{name}");
             assert_eq!(
@@ -1749,7 +1821,8 @@ fn hostile_unreachable_and_inconsistent_remote_replies_are_rejected_without_leak
     assert_eq!(report.result, FleetResult::Partial);
     assert_eq!(report.exit_code, 4);
     assert!(!report.ok);
-    assert_eq!(report.devices[0].result, FleetResult::Updated);
+    assert_eq!(report.devices[0].result, FleetResult::Partial);
+    assert_eq!(report.devices[0].reason, DeviceReason::ClientSkipped);
     assert_eq!(report.devices[1].result, FleetResult::Failed);
     assert_eq!(report.devices[1].reason, DeviceReason::SshFailed);
     assert_eq!(fake.calls.len(), before_calls + 2);
@@ -1986,6 +2059,7 @@ exit "$(cat {exit})"
         &report.devices[0].clients.hermes,
         &report.devices[0].clients.token_bar,
         &report.devices[0].clients.opencode,
+        &report.devices[0].clients.rune,
     ] {
         assert_eq!(client.status, Status::Skipped);
         assert_eq!(

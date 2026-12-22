@@ -37,7 +37,7 @@ import tempfile
 import time
 
 
-SCHEMA = "opencode-go-switcher.receiver.v2"
+SCHEMA = "opencode-go-switcher.receiver.v3"
 PROVIDER_ID = "opencode-go"
 HERMES_ENV_KEY = "OPENCODE_GO_API_KEY"
 TOKEN_BAR_KEY = "opencodeGoKey"
@@ -113,6 +113,7 @@ def _invalid_report():
             "hermes": _client("skipped", "not_attempted"),
             "token_bar": _client("skipped", "not_attempted"),
             "opencode": _client("skipped", "not_attempted"),
+            "rune": _client("skipped", "not_attempted"),
         },
     }
 
@@ -1132,12 +1133,15 @@ def apply_rune(home, token):
 def apply_key(token, home=None):
     """Validate ``token`` and update existing profiles under ``home``.
 
-    ``home`` defaults to the current user's home directory. Returns the fixed
+    ``home`` defaults to the current user's home directory. An explicit home
+    keeps Rune's service registration isolated under that home, while the
+    process default honors an absolute ``XDG_STATE_HOME``. Returns the fixed
     JSON-compatible report dict (including ``exit_code``); never echoes the
     token and never raises for rejected input or per-client failures.
     """
     if not _valid_token(token):
         return _invalid_report()
+    process_default = home is None
     resolved_home = _resolve_home(home)
     pi_result, pi_dir_exists = _process_pi(resolved_home, token)
     gentle_result = _process_gentle(
@@ -1146,6 +1150,9 @@ def apply_key(token, home=None):
     hermes_result = _process_hermes(resolved_home, token)
     token_bar_result = _process_token_bar(resolved_home, token)
     opencode_result = _process_opencode(resolved_home, token)
+    rune_result = apply_rune(
+        None if process_default else resolved_home, token
+    )
     return _build_report(
         {
             "pi": pi_result,
@@ -1153,6 +1160,7 @@ def apply_key(token, home=None):
             "hermes": hermes_result,
             "token_bar": token_bar_result,
             "opencode": opencode_result,
+            "rune": rune_result,
         }
     )
 
@@ -1177,6 +1185,7 @@ def main(argv=None):
                         "hermes": _client("failed", "internal_error"),
                         "token_bar": _client("failed", "internal_error"),
                         "opencode": _client("failed", "internal_error"),
+                        "rune": _client("failed", "internal_error"),
                     }
                 )
     sys.stdout.write(

@@ -2,7 +2,7 @@
 //!
 //! The fleet is a closed set of six logical devices. Callers select a subset
 //! (or all) by logical id or fixed address; arbitrary hosts are refused before
-//! any side effect. Remote updates reuse the embedded `receiver.py` v2 payload
+//! any side effect. Remote updates reuse the embedded `receiver.py` v3 payload
 //! over strict OpenSSH stdin, while Legion is updated in-process with the Rust
 //! [`crate::receiver`] implementation only when `.149` is local. Reports contain
 //! only fixed typed statuses and reason codes; the token never appears in
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
 use zeroize::Zeroizing;
 
-pub const SCHEMA: &str = "opencode-go-switcher.fleet.v2";
+pub const SCHEMA: &str = "opencode-go-switcher.fleet.v3";
 pub const MAX_REMOTE_REPORT_BYTES: usize = 65_536;
 pub const SSH_TIMEOUT_SECONDS: u64 = 45;
 
@@ -629,7 +629,7 @@ fn resolve_local_home(local_home: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn sanitize_typed_report(report: Report) -> Result<Clients, ()> {
-    if report.schema != Schema::V2
+    if report.schema != Schema::V3
         || report.result == ReportResult::InvalidInput
         || !report.is_consistent()
     {
@@ -675,7 +675,8 @@ fn not_attempted_clients() -> Clients {
         gentle_shell: skipped.clone(),
         hermes: skipped.clone(),
         token_bar: skipped.clone(),
-        opencode: skipped,
+        opencode: skipped.clone(),
+        rune: skipped,
     }
 }
 
@@ -707,6 +708,7 @@ fn device_from_clients(
         clients.hermes.status,
         clients.token_bar.status,
         clients.opencode.status,
+        clients.rune.status,
     ];
     let has_updated = statuses.contains(&Status::Updated);
     let has_failed = statuses.contains(&Status::Failed);

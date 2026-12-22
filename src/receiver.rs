@@ -1,15 +1,15 @@
 //! Per-device OpenCode Go credential receiver.
 //!
 //! This module is the Rust local implementation of the receiver protocol. It
-//! updates existing Pi, Gentle Shell, Hermes, Token Bar, and OpenCode profiles
-//! under a caller supplied home directory without printing or returning the
+//! updates existing Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune
+//! profiles under a caller supplied home directory without printing or returning the
 //! token.
 //!
 //! The protocol is the same as the shipped Python remote payload
 //! (`receiver.py`): `apply` validates one token, updates only the existing
-//! `opencode-go` credential entries, and returns a fixed typed [`Report`].
-//! Reports contain only fixed statuses and reason codes; they never contain
-//! tokens, paths, or raw error text.
+//! client credentials or registered Rune service selection, and returns a fixed
+//! typed [`Report`]. Reports contain only fixed statuses and reason codes; they
+//! never contain tokens, paths, or raw error text.
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use zeroize::Zeroizing;
 
-pub const SCHEMA: &str = "opencode-go-switcher.receiver.v2";
+pub const SCHEMA: &str = "opencode-go-switcher.receiver.v3";
 pub const MAX_TOKEN_BYTES: usize = 512;
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const PROVIDER_ID: &str = "opencode-go";
@@ -32,8 +32,8 @@ const HERMES_ENV_KEY_CF: &str = "opencode_go_api_key";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Schema {
-    #[serde(rename = "opencode-go-switcher.receiver.v2")]
-    V2,
+    #[serde(rename = "opencode-go-switcher.receiver.v3")]
+    V3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -135,11 +135,11 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// Reasons accepted by the existing five-client receiver v2 report.
+    /// Reasons accepted by the existing five-client receiver reports.
     ///
     /// Rune-only reason codes are returned by [`apply_rune`] in a
-    /// [`ClientReport`] but must not be accepted inside an old v2 [`Report`]
-    /// or [`Clients`] document.
+    /// [`ClientReport`] but must not be accepted for the five legacy client
+    /// fields.
     pub fn is_legacy_v2(self) -> bool {
         matches!(
             self,
@@ -164,19 +164,86 @@ impl Reason {
                 | Reason::InternalError
         )
     }
-}
 
-fn deserialize_v2_client<'de, D>(deserializer: D) -> Result<ClientReport, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let client = ClientReport::deserialize(deserializer)?;
-    if client.reason.is_legacy_v2() {
-        Ok(client)
-    } else {
-        Err(de::Error::custom("unknown reason"))
+    /// Reasons emitted by the Rune adapter for the `rune` client field.
+    pub fn is_rune(self) -> bool {
+        matches!(
+            self,
+            Reason::Updated
+                | Reason::ProfileMissing
+                | Reason::NotAttempted
+                | Reason::UnsupportedOverride
+                | Reason::CorruptJson
+                | Reason::SymlinkRefused
+                | Reason::NotADirectory
+                | Reason::NotRegularFile
+                | Reason::FileTooLarge
+                | Reason::ReadFailed
+                | Reason::InternalError
+                | Reason::InvalidServiceRegistration
+                | Reason::UnsafeServiceRegistration
+                | Reason::ServiceUnavailable
+                | Reason::ServiceMismatch
+                | Reason::ServiceProtocolError
+                | Reason::CredentialRejected
+                | Reason::CredentialConflict
+                | Reason::ActivationFailed
+                | Reason::CredentialUnverified
+        )
     }
 }
+
+fn valid_client(name: &str, client: &ClientReport) -> bool {
+    let allowed = if name == "rune" {
+        client.reason.is_rune()
+    } else {
+        client.reason.is_legacy_v2()
+    };
+    if !allowed {
+        return false;
+    }
+    match client.status {
+        Status::Updated => {
+            client.reason == Reason::Updated
+                || (name == "gentle_shell" && client.reason == Reason::SharedWithPi)
+        }
+        Status::Skipped => {
+            matches!(client.reason, Reason::ProfileMissing | Reason::NotAttempted)
+                || (name == "gentle_shell" && client.reason == Reason::LinkedToMissingPi)
+        }
+        Status::Failed => !matches!(
+            client.reason,
+            Reason::Updated
+                | Reason::SharedWithPi
+                | Reason::ProfileMissing
+                | Reason::LinkedToMissingPi
+                | Reason::NotAttempted
+        ),
+    }
+}
+
+macro_rules! deserialize_client_field {
+    ($function:ident, $name:literal) => {
+        fn $function<'de, D>(deserializer: D) -> Result<ClientReport, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let client = ClientReport::deserialize(deserializer)?;
+            if valid_client($name, &client) {
+                Ok(client)
+            } else {
+                Err(de::Error::custom("invalid client reason"))
+            }
+        }
+    };
+}
+
+deserialize_client_field!(deserialize_pi, "pi");
+deserialize_client_field!(deserialize_gentle_shell, "gentle_shell");
+deserialize_client_field!(deserialize_hermes, "hermes");
+deserialize_client_field!(deserialize_token_bar, "token_bar");
+deserialize_client_field!(deserialize_opencode, "opencode");
+deserialize_client_field!(deserialize_rune, "rune");
 
 pub mod rune;
 pub use rune::apply_rune;
@@ -191,16 +258,18 @@ pub struct ClientReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clients {
-    #[serde(deserialize_with = "deserialize_v2_client")]
+    #[serde(deserialize_with = "deserialize_pi")]
     pub pi: ClientReport,
-    #[serde(deserialize_with = "deserialize_v2_client")]
+    #[serde(deserialize_with = "deserialize_gentle_shell")]
     pub gentle_shell: ClientReport,
-    #[serde(deserialize_with = "deserialize_v2_client")]
+    #[serde(deserialize_with = "deserialize_hermes")]
     pub hermes: ClientReport,
-    #[serde(deserialize_with = "deserialize_v2_client")]
+    #[serde(deserialize_with = "deserialize_token_bar")]
     pub token_bar: ClientReport,
-    #[serde(deserialize_with = "deserialize_v2_client")]
+    #[serde(deserialize_with = "deserialize_opencode")]
     pub opencode: ClientReport,
+    #[serde(deserialize_with = "deserialize_rune")]
+    pub rune: ClientReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,24 +297,30 @@ impl Report {
             return false;
         }
         let clients = [
-            &self.clients.pi,
-            &self.clients.gentle_shell,
-            &self.clients.hermes,
-            &self.clients.token_bar,
-            &self.clients.opencode,
+            ("pi", &self.clients.pi),
+            ("gentle_shell", &self.clients.gentle_shell),
+            ("hermes", &self.clients.hermes),
+            ("token_bar", &self.clients.token_bar),
+            ("opencode", &self.clients.opencode),
+            ("rune", &self.clients.rune),
         ];
-        if clients.iter().any(|client| !client.reason.is_legacy_v2()) {
+        if clients
+            .iter()
+            .any(|(name, client)| !valid_client(name, client))
+        {
             return false;
         }
         if self.result == ReportResult::InvalidInput {
-            return clients.iter().all(|client| {
+            return clients.iter().all(|(_, client)| {
                 client.status == Status::Skipped && client.reason == Reason::NotAttempted
             });
         }
         let has_updated = clients
             .iter()
-            .any(|client| client.status == Status::Updated);
-        let has_failed = clients.iter().any(|client| client.status == Status::Failed);
+            .any(|(_, client)| client.status == Status::Updated);
+        let has_failed = clients
+            .iter()
+            .any(|(_, client)| client.status == Status::Failed);
         let expected = if has_updated && has_failed {
             ReportResult::Partial
         } else if has_failed {
@@ -286,12 +361,14 @@ pub fn apply(home: &Path, token: &str) -> Report {
     let hermes_result = process_hermes(home, token);
     let token_bar_result = process_token_bar(home, token);
     let opencode_result = process_opencode(home, token);
+    let rune_result = rune::apply_rune(home, token);
     build_report(Clients {
         pi: pi_result,
         gentle_shell: gentle_result,
         hermes: hermes_result,
         token_bar: token_bar_result,
         opencode: opencode_result,
+        rune: rune_result,
     })
 }
 
@@ -301,7 +378,7 @@ fn invalid_report() -> Report {
         reason: Reason::NotAttempted,
     };
     Report {
-        schema: Schema::V2,
+        schema: Schema::V3,
         ok: false,
         result: ReportResult::InvalidInput,
         exit_code: ReportResult::InvalidInput.exit_code(),
@@ -310,7 +387,8 @@ fn invalid_report() -> Report {
             gentle_shell: skipped.clone(),
             hermes: skipped.clone(),
             token_bar: skipped.clone(),
-            opencode: skipped,
+            opencode: skipped.clone(),
+            rune: skipped,
         },
     }
 }
@@ -322,6 +400,7 @@ fn build_report(clients: Clients) -> Report {
         clients.hermes.status,
         clients.token_bar.status,
         clients.opencode.status,
+        clients.rune.status,
     ];
     let has_updated = statuses.contains(&Status::Updated);
     let has_failed = statuses.contains(&Status::Failed);
@@ -335,7 +414,7 @@ fn build_report(clients: Clients) -> Report {
         ReportResult::NoProfiles
     };
     Report {
-        schema: Schema::V2,
+        schema: Schema::V3,
         ok: result == ReportResult::Updated,
         result,
         exit_code: result.exit_code(),

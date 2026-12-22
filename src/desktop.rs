@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 pub const WINDOW_TITLE: &str = "OpenCode Go Switcher";
 pub const DESCRIPTION: &str = "La aplicación enviará la clave elegida por SSH a los equipos seleccionados. Requiere confiar en cada destino.";
-pub const RESTART_ACTION: &str = "After applying, restart Pi, Gentle Shell, Hermes, Token Bar, and OpenCode, including any Hermes gateway, or open a new session, so they load the new credential.";
+pub const RESTART_ACTION: &str = "After applying, restart Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune, including any Hermes gateway, or open a new session, so they load the new credential.";
 
 const KEYRING_LOCKED: &str =
     "Secret Service keyring is locked. Unlock your keyring, then click Retry.";
@@ -36,13 +36,14 @@ const TOKEN_RULE: &str =
 const NAME_RULE: &str = "Account name was not saved: use 1-200 characters without control or direction-override characters.";
 const DUPLICATE_NAME_RULE: &str =
     "That name is already used by another account. Choose a unique name.";
-const HEADERS: [&str; 7] = [
+const HEADERS: [&str; 8] = [
     "Device",
     "Pi",
     "Gentle Shell",
     "Hermes",
     "Token Bar",
     "OpenCode",
+    "Rune",
     "Device result",
 ];
 const EMPTY_ACCOUNTS_PROMPT: &str =
@@ -373,8 +374,9 @@ fn build_widgets() -> Widgets {
     title.set_markup("<span size='x-large' weight='bold'>OpenCode Go Switcher</span>");
     title.set_xalign(0.0);
     header.pack_start(&title, false, false, 0);
-    let subtitle =
-        label("Switch the OpenCode Go key for Pi, Gentle Shell, Hermes, Token Bar, and OpenCode.");
+    let subtitle = label(
+        "Switch the OpenCode Go key for Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune.",
+    );
     subtitle.set_valign(gtk::Align::Center);
     header.pack_start(&subtitle, true, true, 0);
     outer.pack_start(&header, false, false, 0);
@@ -573,6 +575,12 @@ fn build_widgets() -> Widgets {
         false,
         0,
     );
+    right_column.pack_start(
+        &label("Rune updates require an installed, authenticated default local Rune service; open Rune if it is needed."),
+        false,
+        false,
+        0,
+    );
     let results_frame = gtk::Frame::new(Some("Results"));
     let results_box = gtk::Box::new(gtk::Orientation::Vertical, 5);
     results_box.set_border_width(6);
@@ -585,7 +593,12 @@ fn build_widgets() -> Widgets {
     results_grid.set_column_spacing(10);
     results_grid.set_row_spacing(4);
     results_grid.set_hexpand(true);
-    results_box.pack_start(&results_grid, false, false, 0);
+    results_grid.set_size_request(760, -1);
+    let results_scroller =
+        gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    results_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    results_scroller.add(&results_grid);
+    results_box.pack_start(&results_scroller, false, false, 0);
     let result_restart = label("");
     results_box.pack_start(&result_restart, false, false, 0);
     right_column.pack_start(&results_frame, false, false, 0);
@@ -1942,6 +1955,12 @@ fn on_apply_clicked(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     }
     content.pack_start(&label(DESCRIPTION), false, false, 0);
     content.pack_start(
+        &label("Clients updated: Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune. Rune updates require an installed, authenticated default local Rune service on each target; open Rune first if it is not running."),
+        false,
+        false,
+        0,
+    );
+    content.pack_start(
         &label(&format!(
             "This will send the saved credential for account \"{}\" over SSH to the selected remote machines; the local controller updates locally. Nothing has been applied yet.",
             name
@@ -2174,6 +2193,26 @@ fn start_dispatch(
     });
 }
 
+fn rune_hint(report: &FleetReport) -> Option<&'static str> {
+    let mut missing = false;
+    let mut unavailable = false;
+    for device in &report.devices {
+        let rune = &device.clients.rune;
+        match (rune.status, rune.reason) {
+            (Status::Skipped, Reason::ProfileMissing) => missing = true,
+            (Status::Failed, _) => unavailable = true,
+            _ => {}
+        }
+    }
+    if missing {
+        Some("Rune profile missing: open Rune on the target device to register its local service, then apply again.")
+    } else if unavailable {
+        Some("Rune service unavailable or rejected the update: open Rune and check its registered local service, then apply again.")
+    } else {
+        None
+    }
+}
+
 fn render_unexpected_failure(widgets: &Widgets, shared: &Rc<RefCell<State>>) {
     if shared.borrow().destroyed {
         return;
@@ -2205,7 +2244,7 @@ fn render_report(
     let (title, detail) = match report.result {
         FleetResult::Updated => (
             "Complete — all selected clients updated",
-            "Every selected device updated Pi, Gentle Shell, Hermes, Token Bar, and OpenCode.",
+            "Every selected device updated Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune.",
         ),
         FleetResult::Partial => (
             "Partial — some selected devices or clients were not updated",
@@ -2234,7 +2273,11 @@ fn render_report(
         widgets.result_restart.set_text("");
         return;
     }
-    widgets.result_detail.set_text(detail);
+    let detail = match rune_hint(report) {
+        Some(hint) => format!("{detail} {hint}"),
+        None => detail.to_string(),
+    };
+    widgets.result_detail.set_text(&detail);
     for (column, text) in HEADERS.iter().enumerate() {
         let header = gtk::Label::new(None);
         header.set_markup(&format!("<b>{text}</b>"));
@@ -2253,6 +2296,7 @@ fn render_report(
             &device.clients.hermes,
             &device.clients.token_bar,
             &device.clients.opencode,
+            &device.clients.rune,
         ];
         for (column, client) in clients.iter().enumerate() {
             let cell = cell_label(&client_cell(client), 12);
@@ -2263,7 +2307,7 @@ fn render_report(
         let result_cell = cell_label(&device_result_cell(device), 14);
         widgets
             .results_grid
-            .attach(&result_cell, 6, row_index, 1, 1);
+            .attach(&result_cell, 7, row_index, 1, 1);
     }
     widgets.results_grid.show_all();
     widgets.result_restart.set_text(RESTART_ACTION);

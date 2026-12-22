@@ -17,7 +17,7 @@ use tempfile::TempDir;
 const ALLOWED_TOKEN_CHARS: &str =
     "-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/:@=";
 
-const INVALID_REPORT_LINE: &str = r#"{"schema":"opencode-go-switcher.receiver.v2","ok":false,"result":"invalid_input","exit_code":2,"clients":{"pi":{"status":"skipped","reason":"not_attempted"},"gentle_shell":{"status":"skipped","reason":"not_attempted"},"hermes":{"status":"skipped","reason":"not_attempted"},"token_bar":{"status":"skipped","reason":"not_attempted"},"opencode":{"status":"skipped","reason":"not_attempted"}}}"#;
+const INVALID_REPORT_LINE: &str = r#"{"schema":"opencode-go-switcher.receiver.v3","ok":false,"result":"invalid_input","exit_code":2,"clients":{"pi":{"status":"skipped","reason":"not_attempted"},"gentle_shell":{"status":"skipped","reason":"not_attempted"},"hermes":{"status":"skipped","reason":"not_attempted"},"token_bar":{"status":"skipped","reason":"not_attempted"},"opencode":{"status":"skipped","reason":"not_attempted"},"rune":{"status":"skipped","reason":"not_attempted"}}}"#;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TreeEntry {
@@ -203,6 +203,7 @@ fn assert_client(report: &Report, name: &str, status: Status, reason: Reason) {
         "hermes" => &report.clients.hermes,
         "token_bar" => &report.clients.token_bar,
         "opencode" => &report.clients.opencode,
+        "rune" => &report.clients.rune,
         other => panic!("unknown client {other}"),
     };
     assert_eq!(client.status, status, "{name} status");
@@ -305,7 +306,7 @@ fn toggle_a_to_b_updates_all_five_clients_without_leaks() {
     );
 
     let report = apply(&home, new_b);
-    assert_eq!(report.schema, Schema::V2);
+    assert_eq!(report.schema, Schema::V3);
     assert_eq!(report.result, ReportResult::Updated);
     assert!(report.ok);
     assert_eq!(report.exit_code, 0);
@@ -313,6 +314,7 @@ fn toggle_a_to_b_updates_all_five_clients_without_leaks() {
     for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
         assert_client(&report, client, Status::Updated, Reason::Updated);
     }
+    assert_client(&report, "rune", Status::Skipped, Reason::ProfileMissing);
     let serialized = report_json(&report);
     assert!(!serialized.contains(new_b));
     assert!(!serialized.contains(old_a));
@@ -425,6 +427,7 @@ fn independent_profiles_create_missing_credential_files_with_private_modes() {
     for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
         assert_client(&report, client, Status::Updated, Reason::Updated);
     }
+    assert_client(&report, "rune", Status::Skipped, Reason::ProfileMissing);
     assert_eq!(
         read_json(&pi_auth(&home))["opencode-go"],
         json!({"type": "api_key", "key": token})
@@ -525,7 +528,14 @@ fn no_existing_profiles_returns_no_profiles_without_side_effects() {
     assert_eq!(report.exit_code, 3);
     assert!(!report.ok);
     assert!(report.is_consistent());
-    for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
+    for client in [
+        "pi",
+        "gentle_shell",
+        "hermes",
+        "token_bar",
+        "opencode",
+        "rune",
+    ] {
         assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
     }
     assert_eq!(tree_state(&home), before);
@@ -1178,7 +1188,7 @@ fn only_new_client_profiles_update_without_creating_old_profiles() {
     let token_a = "sk-fabricated-new-only-A";
 
     let report = apply(&home, token_a);
-    assert_eq!(report.schema, Schema::V2);
+    assert_eq!(report.schema, Schema::V3);
     assert_eq!(report.result, ReportResult::Updated);
     assert!(report.ok);
     assert_eq!(report.exit_code, 0);
@@ -1189,6 +1199,7 @@ fn only_new_client_profiles_update_without_creating_old_profiles() {
     for client in ["token_bar", "opencode"] {
         assert_client(&report, client, Status::Updated, Reason::Updated);
     }
+    assert_client(&report, "rune", Status::Skipped, Reason::ProfileMissing);
     assert_eq!(
         read_json(&token_bar_credentials(&home)),
         json!({"opencodeGoKey": token_a})
@@ -1236,7 +1247,14 @@ fn missing_new_profile_dirs_are_skipped_without_extra_dirs_or_partial_side_effec
         let report = apply(&home, "sk-fabricated-no-new-profiles");
         assert_eq!(report.result, ReportResult::NoProfiles);
         assert_eq!(report.exit_code, 3);
-        for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
+        for client in [
+            "pi",
+            "gentle_shell",
+            "hermes",
+            "token_bar",
+            "opencode",
+            "rune",
+        ] {
             assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
         }
         assert_eq!(tree_state(&home), before);
@@ -1252,7 +1270,7 @@ fn missing_new_profile_dirs_are_skipped_without_extra_dirs_or_partial_side_effec
         assert_eq!(report.result, ReportResult::Updated);
         assert_eq!(report.exit_code, 0);
         assert_client(&report, "token_bar", Status::Updated, Reason::Updated);
-        for client in ["pi", "gentle_shell", "hermes", "opencode"] {
+        for client in ["pi", "gentle_shell", "hermes", "opencode", "rune"] {
             assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
         }
         assert_eq!(
@@ -1790,9 +1808,16 @@ fn invalid_token_returns_fixed_report_without_echo_or_side_effects() {
         assert_eq!(report.result, ReportResult::InvalidInput);
         assert_eq!(report.exit_code, 2);
         assert!(!report.ok);
-        assert_eq!(report.schema, Schema::V2);
+        assert_eq!(report.schema, Schema::V3);
         assert!(report.is_consistent());
-        for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
+        for client in [
+            "pi",
+            "gentle_shell",
+            "hermes",
+            "token_bar",
+            "opencode",
+            "rune",
+        ] {
             assert_client(&report, client, Status::Skipped, Reason::NotAttempted);
         }
         assert_eq!(report_json(&report), INVALID_REPORT_LINE);
@@ -1837,7 +1862,14 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["pi", "gentle_shell", "hermes", "token_bar", "opencode"]
+        [
+            "pi",
+            "gentle_shell",
+            "hermes",
+            "token_bar",
+            "opencode",
+            "rune"
+        ]
     );
     for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
         assert_eq!(
@@ -1852,6 +1884,10 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
         assert_eq!(value["clients"][client]["status"], "updated");
         assert_eq!(value["clients"][client]["reason"], "updated");
     }
+    assert_eq!(
+        value["clients"]["rune"],
+        json!({"status": "skipped", "reason": "profile_missing"})
+    );
 
     let invalid = apply(&home, "bad token");
     assert_eq!(invalid.result, ReportResult::InvalidInput);
@@ -1896,7 +1932,7 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
         .remove("hermes");
     assert!(serde_json::from_value::<Report>(missing_client).is_err());
 
-    for missing in ["token_bar", "opencode"] {
+    for missing in ["token_bar", "opencode", "rune"] {
         let mut missing_new = value.clone();
         missing_new["clients"]
             .as_object_mut()
@@ -1909,6 +1945,50 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
     stale_v1["schema"] = json!("opencode-go-switcher.receiver.v1");
     assert!(serde_json::from_value::<Report>(stale_v1).is_err());
 
+    let mut stale_v2 = value.clone();
+    stale_v2["schema"] = json!("opencode-go-switcher.receiver.v2");
+    assert!(serde_json::from_value::<Report>(stale_v2).is_err());
+
+    let mut old_field_rune_reason = value.clone();
+    old_field_rune_reason["clients"]["pi"] =
+        json!({"status": "failed", "reason": "service_unavailable"});
+    old_field_rune_reason["result"] = json!("partial");
+    old_field_rune_reason["exit_code"] = json!(4);
+    old_field_rune_reason["ok"] = json!(false);
+    assert!(serde_json::from_value::<Report>(old_field_rune_reason).is_err());
+
+    let mut rune_legacy_reason = value.clone();
+    rune_legacy_reason["clients"]["rune"] = json!({"status": "failed", "reason": "shared_with_pi"});
+    rune_legacy_reason["result"] = json!("partial");
+    rune_legacy_reason["exit_code"] = json!(4);
+    rune_legacy_reason["ok"] = json!(false);
+    assert!(serde_json::from_value::<Report>(rune_legacy_reason).is_err());
+
+    let mut rune_skipped_failed_reason = value.clone();
+    rune_skipped_failed_reason["clients"]["rune"] =
+        json!({"status": "skipped", "reason": "service_unavailable"});
+    assert!(serde_json::from_value::<Report>(rune_skipped_failed_reason).is_err());
+
+    let mut old_updated_missing_reason = value.clone();
+    old_updated_missing_reason["clients"]["pi"] =
+        json!({"status": "updated", "reason": "profile_missing"});
+    assert!(serde_json::from_value::<Report>(old_updated_missing_reason).is_err());
+
+    let mut old_failed_shared_reason = value.clone();
+    old_failed_shared_reason["clients"]["pi"] =
+        json!({"status": "failed", "reason": "shared_with_pi"});
+    assert!(serde_json::from_value::<Report>(old_failed_shared_reason).is_err());
+
+    let mut valid_rune_reason = value.clone();
+    valid_rune_reason["clients"]["rune"] =
+        json!({"status": "failed", "reason": "service_unavailable"});
+    valid_rune_reason["result"] = json!("updated");
+    valid_rune_reason["ok"] = json!(true);
+    valid_rune_reason["exit_code"] = json!(0);
+    assert!(serde_json::from_value::<Report>(valid_rune_reason.clone()).is_ok());
+    let valid_rune_report: Report = serde_json::from_value(valid_rune_reason).unwrap();
+    assert!(!valid_rune_report.is_consistent());
+
     let mut extra_field = value.clone();
     extra_field["clients"]["pi"]["detail"] = json!("secret");
     assert!(serde_json::from_value::<Report>(extra_field).is_err());
@@ -1919,7 +1999,7 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
 
     let duplicate = json_text.replacen(
         "\"schema\":",
-        "\"schema\":\"opencode-go-switcher.receiver.v2\",\"schema\":",
+        "\"schema\":\"opencode-go-switcher.receiver.v3\",\"schema\":",
         1,
     );
     assert!(serde_json::from_str::<Report>(&duplicate).is_err());
@@ -1942,6 +2022,9 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
     inconsistent = report.clone();
     inconsistent.clients.opencode.status = Status::Failed;
     assert!(!inconsistent.is_consistent());
+    inconsistent = report.clone();
+    inconsistent.clients.rune.status = Status::Failed;
+    assert!(!inconsistent.is_consistent());
 
     assert_eq!(ReportResult::Updated.exit_code(), 0);
     assert_eq!(ReportResult::Failed.exit_code(), 1);
@@ -1952,7 +2035,7 @@ fn typed_report_round_trips_and_strict_deserialization_rejects_unknowns() {
 
 #[test]
 fn baseline_fixtures_match_established_receiver_output() {
-    const A2B_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"updated","reason":"updated"}}}"#;
+    const A2B_REPORT: &str = r#"{"schema":"opencode-go-switcher.receiver.v3","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"updated"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"updated","reason":"updated"},"opencode":{"status":"updated","reason":"updated"},"rune":{"status":"skipped","reason":"profile_missing"}}}"#;
     const A2B_PI: &str = r#"{
   "anthropic": {
     "type": "api_key",
@@ -2040,7 +2123,7 @@ fn baseline_fixtures_match_established_receiver_output() {
         let report = apply(&home, "sk-fabricated-partial");
         assert_eq!(
             report_json(&report),
-            r#"{"schema":"opencode-go-switcher.receiver.v2","ok":false,"result":"partial","exit_code":4,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"failed","reason":"corrupt_json"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"}}}"#
+            r#"{"schema":"opencode-go-switcher.receiver.v3","ok":false,"result":"partial","exit_code":4,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"failed","reason":"corrupt_json"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"},"rune":{"status":"skipped","reason":"profile_missing"}}}"#
         );
         assert_eq!(
             fs::read_to_string(&pi).unwrap(),
@@ -2063,7 +2146,7 @@ fn baseline_fixtures_match_established_receiver_output() {
         let report = apply(&home, "sk-fabricated-shared");
         assert_eq!(
             report_json(&report),
-            r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"shared_with_pi"},"hermes":{"status":"skipped","reason":"profile_missing"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"}}}"#
+            r#"{"schema":"opencode-go-switcher.receiver.v3","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"updated","reason":"updated"},"gentle_shell":{"status":"updated","reason":"shared_with_pi"},"hermes":{"status":"skipped","reason":"profile_missing"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"},"rune":{"status":"skipped","reason":"profile_missing"}}}"#
         );
         assert_eq!(
             fs::read_to_string(&pi).unwrap(),
@@ -2079,7 +2162,7 @@ fn baseline_fixtures_match_established_receiver_output() {
         let report = apply(&home, "sk-fabricated-crlf");
         assert_eq!(
             report_json(&report),
-            r#"{"schema":"opencode-go-switcher.receiver.v2","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"skipped","reason":"profile_missing"},"gentle_shell":{"status":"skipped","reason":"profile_missing"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"}}}"#
+            r#"{"schema":"opencode-go-switcher.receiver.v3","ok":true,"result":"updated","exit_code":0,"clients":{"pi":{"status":"skipped","reason":"profile_missing"},"gentle_shell":{"status":"skipped","reason":"profile_missing"},"hermes":{"status":"updated","reason":"updated"},"token_bar":{"status":"skipped","reason":"profile_missing"},"opencode":{"status":"skipped","reason":"profile_missing"},"rune":{"status":"skipped","reason":"profile_missing"}}}"#
         );
         assert_eq!(
             fs::read(&hermes).unwrap(),

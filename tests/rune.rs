@@ -182,7 +182,7 @@ fn legacy_v2_reports_still_reject_new_rune_reasons() {
         r#"{"status":"failed","reason":"service_unavailable"}"#
     );
     let legacy_with_rune_reason = json!({
-        "schema": "opencode-go-switcher.receiver.v2",
+        "schema": "opencode-go-switcher.receiver.v3",
         "ok": false,
         "result": "failed",
         "exit_code": 1,
@@ -192,10 +192,14 @@ fn legacy_v2_reports_still_reject_new_rune_reasons() {
             "hermes": {"status": "skipped", "reason": "profile_missing"},
             "token_bar": {"status": "skipped", "reason": "profile_missing"},
             "opencode": {"status": "skipped", "reason": "profile_missing"},
+            "rune": {"status": "skipped", "reason": "profile_missing"},
         },
     });
-    assert!(serde_json::from_value::<Report>(legacy_with_rune_reason).is_err());
-    let valid_legacy = json!({
+    assert!(serde_json::from_value::<Report>(legacy_with_rune_reason.clone()).is_err());
+    let mut stale_v2 = legacy_with_rune_reason;
+    stale_v2["schema"] = json!("opencode-go-switcher.receiver.v2");
+    assert!(serde_json::from_value::<Report>(stale_v2).is_err());
+    let valid_legacy_v2 = json!({
         "schema": "opencode-go-switcher.receiver.v2",
         "ok": true,
         "result": "updated",
@@ -208,7 +212,48 @@ fn legacy_v2_reports_still_reject_new_rune_reasons() {
             "opencode": {"status": "updated", "reason": "updated"},
         },
     });
-    assert!(serde_json::from_value::<Report>(valid_legacy).is_ok());
+    assert!(serde_json::from_value::<Report>(valid_legacy_v2).is_err());
+    let rune_legacy_reason = json!({
+        "schema": "opencode-go-switcher.receiver.v3",
+        "ok": false,
+        "result": "failed",
+        "exit_code": 1,
+        "clients": {
+            "pi": {"status": "skipped", "reason": "profile_missing"},
+            "gentle_shell": {"status": "skipped", "reason": "profile_missing"},
+            "hermes": {"status": "skipped", "reason": "profile_missing"},
+            "token_bar": {"status": "skipped", "reason": "profile_missing"},
+            "opencode": {"status": "skipped", "reason": "profile_missing"},
+            "rune": {"status": "failed", "reason": "shared_with_pi"},
+        },
+    });
+    assert!(serde_json::from_value::<Report>(rune_legacy_reason).is_err());
+    let valid_v3 = json!({
+        "schema": "opencode-go-switcher.receiver.v3",
+        "ok": true,
+        "result": "updated",
+        "exit_code": 0,
+        "clients": {
+            "pi": {"status": "updated", "reason": "updated"},
+            "gentle_shell": {"status": "updated", "reason": "updated"},
+            "hermes": {"status": "updated", "reason": "updated"},
+            "token_bar": {"status": "updated", "reason": "updated"},
+            "opencode": {"status": "updated", "reason": "updated"},
+            "rune": {"status": "updated", "reason": "updated"},
+        },
+    });
+    let parsed: Report = serde_json::from_value(valid_v3.clone()).unwrap();
+    assert!(parsed.is_consistent());
+    let mut rune_failure = valid_v3;
+    rune_failure["ok"] = json!(false);
+    rune_failure["result"] = json!("failed");
+    rune_failure["exit_code"] = json!(1);
+    for name in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
+        rune_failure["clients"][name] = json!({"status": "skipped", "reason": "profile_missing"});
+    }
+    rune_failure["clients"]["rune"] = json!({"status": "failed", "reason": "service_unavailable"});
+    let parsed: Report = serde_json::from_value(rune_failure).unwrap();
+    assert!(parsed.is_consistent());
 }
 
 // -- synthetic loopback fixture and server-backed tests ---------------------
