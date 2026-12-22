@@ -1429,6 +1429,92 @@ class FleetTest(unittest.TestCase):
                 client, {"status": "skipped", "reason": "profile_missing"}
             )
 
+    def test_only_new_client_profiles_are_not_full_device_or_fleet_success(self):
+        fleet = self.load_fleet()
+        token = "sk-fabricated-only-new"
+        hex_home = self.hosts["192.168.1.31"]
+        (hex_home / ".config" / "token-bar").mkdir(parents=True)
+        (hex_home / ".local" / "share" / "opencode").mkdir(parents=True)
+
+        report, out, err = self.call_dispatch(
+            fleet, token, selection=["hexatron"], local_addresses=()
+        )
+        self.assert_report_shape(report)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(report["result"], "partial")
+        self.assertEqual(report["exit_code"], 4)
+        self.assertFalse(report["ok"])
+        device = report["devices"][0]
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        self.assertFalse(device["ok"])
+        self.assertEqual(
+            device["clients"],
+            {
+                "pi": {"status": "skipped", "reason": "profile_missing"},
+                "gentle_shell": {
+                    "status": "skipped",
+                    "reason": "profile_missing",
+                },
+                "hermes": {
+                    "status": "skipped",
+                    "reason": "profile_missing",
+                },
+                "token_bar": {
+                    "status": "updated",
+                    "reason": "updated",
+                },
+                "opencode": {
+                    "status": "updated",
+                    "reason": "updated",
+                },
+            },
+        )
+        self.assertEqual(
+            self.read_token_bar_key(hex_home),
+            {"opencodeGoKey": token},
+        )
+        self.assertEqual(
+            self.read_opencode_auth(hex_home),
+            {"opencode-go": {"type": "api", "key": token}},
+        )
+        for directory in (".pi", ".gentle-shell", ".hermes"):
+            self.assertFalse((hex_home / directory).exists())
+        self.assertNotIn(token, json.dumps(report))
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["destination"], "192.168.1.31")
+        self.assertEqual(calls[0]["kind"], "dispatch")
+
+        old_home = self.hosts["192.168.1.42"]
+        self.make_profiles(
+            old_home, token_bar=False, opencode=False, old="sk-fabricated-old"
+        )
+        report, out, err = self.call_dispatch(
+            fleet, token, selection=["windows"], local_addresses=()
+        )
+        self.assert_report_shape(report)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(report["result"], "partial")
+        self.assertEqual(report["exit_code"], 4)
+        self.assertFalse(report["ok"])
+        device = report["devices"][0]
+        self.assertEqual(device["result"], "partial")
+        self.assertEqual(device["reason"], "client_skipped")
+        for client in ("pi", "gentle_shell", "hermes"):
+            self.assertEqual(
+                device["clients"][client],
+                {"status": "updated", "reason": "updated"},
+            )
+        for client in ("token_bar", "opencode"):
+            self.assertEqual(
+                device["clients"][client],
+                {"status": "skipped", "reason": "profile_missing"},
+            )
+        self.assertFalse((old_home / ".config").exists())
+        self.assertFalse((old_home / ".local").exists())
+        self.assertNotIn(token, json.dumps(report))
+
     def test_safe_partial_results_when_one_host_fails(self):
         fleet = self.load_fleet()
         token = "sk-fabricated-partial"

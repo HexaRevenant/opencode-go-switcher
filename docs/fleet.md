@@ -3,10 +3,10 @@
 `src/fleet.rs` is the closed six-device inventory and dispatch core for the
 GTK controller. It validates the whole request, label/address/platform data,
 selection, and per-host SSH usernames before any side effect, then updates the
-three clients either in-process with the Rust receiver on a local Legion or
-through strict noninteractive OpenSSH to remote devices. The unchanged
-`fleet.py` and its tests remain the behavior reference; the controller never
-runs Python locally.
+five clients (Pi, Gentle Shell, Hermes, Token Bar, OpenCode) either in-process
+with the Rust receiver on a local Legion or through strict noninteractive
+OpenSSH to remote devices. The reference `fleet.py` and its tests remain the
+behavior reference; the controller never runs Python locally.
 
 ## Quick path
 
@@ -25,7 +25,7 @@ let report = dispatch(
     Some(&usernames),
 );
 if report.result == FleetResult::Updated {
-    // All three clients updated on every selected device.
+    // All five clients updated on every selected device.
 }
 ```
 
@@ -64,7 +64,7 @@ destination, alias, or fallback anywhere and is rejected like any unknown host.
 | `dispatch_with(token, &[S], Option<&Usernames>, &DispatchOptions, &mut dyn SshTransport) -> FleetReport` | Same behavior with explicit `local_home`/`local_addresses` and an injectable transport for tests/embedding. |
 | `SshTransport::run(&mut self, &SshCall) -> Result<SshOutput, TransportFailure>` | Transport seam; `SshCall` exposes `address()`, `username()`, `platform()`, `remote_command()`, `payload()` without Debug token output. |
 | `SystemSsh::new(Duration)` / `Default` | Strict OpenSSH runner; default timeout 45 s (`SSH_TIMEOUT_SECONDS`). |
-| `FleetReport`, `DeviceResult`, `FleetResult`, `DeviceReason`, `Transport`, `Clients` | Compact typed requests/results; `DeviceResult.clients` is the receiver's typed `Clients` (`pi`, `gentle_shell`, `hermes`), each a `ClientReport { status, reason }`. |
+| `FleetReport`, `DeviceResult`, `FleetResult`, `DeviceReason`, `Transport`, `Clients` | Compact typed requests/results; `DeviceResult.clients` is the receiver's typed `Clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`), each a `ClientReport { status, reason }`. |
 
 `InvalidInput` carries only fixed reason codes `invalid_token`,
 `invalid_selection`, and `invalid_username`; `dispatch`/`dispatch_with` return
@@ -73,17 +73,19 @@ an `invalid_input` report with `devices: []` instead of raising.
 ## Report contract
 
 ```json
-{"schema":"opencode-go-switcher.fleet.v1","ok":false,"result":"partial","exit_code":4,
+{"schema":"opencode-go-switcher.fleet.v2","ok":false,"result":"partial","exit_code":4,
  "devices":[{"id":"hexatron","label":"Hexatron","address":"192.168.1.31",
    "transport":"ssh","ok":false,"result":"partial","reason":"client_skipped",
-   "clients":{"pi":{"status":"skipped","reason":"profile_missing"},
+   "clients":{"pi":{"status":"updated","reason":"updated"},
      "gentle_shell":{"status":"skipped","reason":"profile_missing"},
-     "hermes":{"status":"updated","reason":"updated"}}}]}
+     "hermes":{"status":"updated","reason":"updated"},
+     "token_bar":{"status":"updated","reason":"updated"},
+     "opencode":{"status":"skipped","reason":"profile_missing"}}}]}
 ```
 
 | Top-level `result` | Exit | Meaning |
 |--------------------|------|---------|
-| `updated` | 0 | Every selected device has `updated` for Pi, Gentle Shell, and Hermes. |
+| `updated` | 0 | Every selected device has `updated` for Pi, Gentle Shell, Hermes, Token Bar, and OpenCode. |
 | `partial` | 4 | Some client/device updated, but at least one was skipped, failed, or unreachable. |
 | `no_profiles` | 3 | Every selected device had no existing supported profiles. |
 | `failed` | 1 | Nothing updated (transport, reply validation, or remote failure). |
@@ -92,12 +94,14 @@ an `invalid_input` report with `devices: []` instead of raising.
 Per-device `result` is `updated`, `partial`, `failed`, or `no_profiles`;
 `reason` is a fixed code: `updated`, `client_skipped`, `client_failed`,
 `no_profiles`, `ssh_failed`, `timeout`, `invalid_response`, or `local_failed`.
-Transport/local failures report all three clients as
+Transport/local failures report all five clients as
 `{status: "skipped", reason: "not_attempted"}`. A device is complete only when
-all three clients are `status: "updated"` (including Gentle Shell
-`shared_with_pi`); a receiver report with a missing or failed client is
-downgraded to `partial`/`no_profiles`, never full success. One failed device
-does not stop the others and every per-device result is returned.
+all five clients are `status: "updated"` (including Gentle Shell
+`shared_with_pi`); a receiver report with a skipped or failed client (for
+example a missing profile that the receiver itself reports as skipped-only
+`updated`) is downgraded to `partial`/`no_profiles` at the fleet layer, never
+full success. One failed device does not stop the others and every per-device
+result is returned.
 
 ## Dispatch safety
 
@@ -126,9 +130,10 @@ does not stop the others and every per-device result is returned.
   their own fixed address, per-host username, and OpenSSH host-key check; no
   preflight, host-key alias, fallback address, or retry is used.
 - **Sanitized typed replies.** Remote stdout must be one strict JSON receiver
-  report within 64 KiB, parsed into typed `receiver::Report` with
-  `deny_unknown_fields` and checked with `Report::is_consistent()` plus the
-  subprocess exit code (255 is `ssh_failed`). Missing clients, invalid JSON,
+  report (`opencode-go-switcher.receiver.v2`) within 64 KiB, parsed into typed
+  `receiver::Report` with `deny_unknown_fields` and checked with
+  `Report::is_consistent()` plus the subprocess exit code (255 is
+  `ssh_failed`). Stale v1 schema, missing/extra clients, invalid JSON,
   unknown/spoofed fields or enums, inconsistent results, and exit mismatches
   become `invalid_response` with no token, path, or raw output leakage.
 - **Local Legion.** `legion` is applied in-process with `receiver::apply` and
@@ -150,8 +155,10 @@ does not stop the others and every per-device result is returned.
   each target: `python3` on Hexatron, Mac mini, Legion, and MacBook Neo (`.97`);
   both Windows targets (`.42` and `.77`) use the fixed `py -3` launcher. The
   SSH username selects the Windows profile (`%USERPROFILE%`). Existing
-  profile directories are required for updates; missing profiles are skipped
-  and reported, so they cannot produce full success.
+  profile directories for Pi, Gentle Shell, Hermes, Token Bar
+  (`%USERPROFILE%\.config\token-bar`), and OpenCode
+  (`%USERPROFILE%\.local\share\opencode`) are required for updates; missing
+  profiles are skipped and reported, so they cannot produce full success.
 
 ## Verification
 
@@ -170,7 +177,7 @@ Checklist:
 - [ ] `list_devices()` exposes exactly `.31`, `.42`, `.17`, `.149`, `.77`, `.97`
   with no `.60` destination or fallback.
 - [ ] Invalid token/selection/username returns `invalid_input` with no effects.
-- [ ] All three clients are `updated` on every selected device for a full
+- [ ] All five clients are `updated` on every selected device for a full
   success; partial/skipped/failed outcomes are never reported complete.
 - [ ] Remote dispatch uses strict OpenSSH, stdin-only embedded receiver, bounded
   stdout, timeout/reap, no token leaks, and one attempt per selected device.
