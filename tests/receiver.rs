@@ -1170,6 +1170,368 @@ fn symlinked_credential_and_profile_paths_are_refused() {
 }
 
 #[test]
+fn only_new_client_profiles_update_without_creating_old_profiles() {
+    let (_tmp, home) = fresh_home();
+    fs::create_dir_all(token_bar_dir(&home)).unwrap();
+    fs::create_dir_all(opencode_dir(&home)).unwrap();
+    let before = tree_state(&home);
+    let token_a = "sk-fabricated-new-only-A";
+
+    let report = apply(&home, token_a);
+    assert_eq!(report.schema, Schema::V2);
+    assert_eq!(report.result, ReportResult::Updated);
+    assert!(report.ok);
+    assert_eq!(report.exit_code, 0);
+    assert!(report.is_consistent());
+    for client in ["pi", "gentle_shell", "hermes"] {
+        assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+    }
+    for client in ["token_bar", "opencode"] {
+        assert_client(&report, client, Status::Updated, Reason::Updated);
+    }
+    assert_eq!(
+        read_json(&token_bar_credentials(&home)),
+        json!({"opencodeGoKey": token_a})
+    );
+    assert_eq!(
+        read_json(&opencode_auth(&home)),
+        json!({"opencode-go": {"type": "api", "key": token_a}})
+    );
+    for path in [token_bar_credentials(&home), opencode_auth(&home)] {
+        assert_eq!(file_mode(&path), 0o600);
+    }
+    for directory in [".pi", ".gentle-shell", ".hermes"] {
+        assert!(!home.join(directory).exists());
+    }
+    assert!(!report_json(&report).contains(token_a));
+    assert!(!report_json(&report).contains(&home.to_string_lossy().to_string()));
+    let after = tree_state(&home);
+    let mut expected_keys: Vec<String> = before.keys().cloned().collect();
+    expected_keys.push(".config/token-bar/credentials.json".to_string());
+    expected_keys.push(".local/share/opencode/auth.json".to_string());
+    expected_keys.sort();
+    assert_eq!(after.keys().cloned().collect::<Vec<_>>(), expected_keys);
+
+    let token_b = "sk-fabricated-new-only-B";
+    let report = apply(&home, token_b);
+    assert_eq!(report.result, ReportResult::Updated);
+    assert_eq!(
+        read_json(&token_bar_credentials(&home)),
+        json!({"opencodeGoKey": token_b})
+    );
+    assert_eq!(
+        read_json(&opencode_auth(&home)),
+        json!({"opencode-go": {"type": "api", "key": token_b}})
+    );
+    assert!(!report_json(&report).contains(token_b));
+}
+
+#[test]
+fn missing_new_profile_dirs_are_skipped_without_extra_dirs_or_partial_side_effects() {
+    {
+        let (_tmp, home) = fresh_home();
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::create_dir_all(home.join(".local").join("share")).unwrap();
+        let before = tree_state(&home);
+        let report = apply(&home, "sk-fabricated-no-new-profiles");
+        assert_eq!(report.result, ReportResult::NoProfiles);
+        assert_eq!(report.exit_code, 3);
+        for client in ["pi", "gentle_shell", "hermes", "token_bar", "opencode"] {
+            assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+        }
+        assert_eq!(tree_state(&home), before);
+        assert!(!token_bar_dir(&home).exists());
+        assert!(!opencode_dir(&home).exists());
+    }
+    {
+        let (_tmp, home) = fresh_home();
+        fs::create_dir_all(token_bar_dir(&home)).unwrap();
+        let before = tree_state(&home);
+        let token = "sk-fabricated-only-token-bar";
+        let report = apply(&home, token);
+        assert_eq!(report.result, ReportResult::Updated);
+        assert_eq!(report.exit_code, 0);
+        assert_client(&report, "token_bar", Status::Updated, Reason::Updated);
+        for client in ["pi", "gentle_shell", "hermes", "opencode"] {
+            assert_client(&report, client, Status::Skipped, Reason::ProfileMissing);
+        }
+        assert_eq!(
+            read_json(&token_bar_credentials(&home)),
+            json!({"opencodeGoKey": token})
+        );
+        assert!(!home.join(".local").exists());
+        let mut expected_keys: Vec<String> = before.keys().cloned().collect();
+        expected_keys.push(".config/token-bar/credentials.json".to_string());
+        expected_keys.sort();
+        assert_eq!(
+            tree_state(&home).keys().cloned().collect::<Vec<_>>(),
+            expected_keys
+        );
+        assert!(!report_json(&report).contains(token));
+    }
+}
+
+#[test]
+fn new_client_corrupt_or_incompatible_json_is_refused_without_writes() {
+    let cases: Vec<(&str, &str, Vec<u8>)> = vec![
+        ("token_bar", "malformed", b"{broken".to_vec()),
+        (
+            "token_bar",
+            "duplicate",
+            br#"{"opencodeGoKey":"a","opencodeGoKey":"b"}"#.to_vec(),
+        ),
+        (
+            "token_bar",
+            "duplicate-nested",
+            br#"{"preferences":{"x":1,"x":2},"opencodeGoKey":"a"}"#.to_vec(),
+        ),
+        ("token_bar", "non-object", b"[]".to_vec()),
+        (
+            "token_bar",
+            "non-string-key",
+            br#"{"opencodeGoKey":123}"#.to_vec(),
+        ),
+        (
+            "token_bar",
+            "null-key",
+            br#"{"opencodeGoKey":null}"#.to_vec(),
+        ),
+        (
+            "token_bar",
+            "invalid-utf8",
+            b"{\"opencodeGoKey\":\"\xff\"}".to_vec(),
+        ),
+        (
+            "token_bar",
+            "nul-byte",
+            b"{\"opencodeGoKey\":\"a\x00b\"}".to_vec(),
+        ),
+        ("opencode", "malformed", b"{broken".to_vec()),
+        (
+            "opencode",
+            "duplicate",
+            br#"{"opencode-go":{"type":"api","key":"a"},"opencode-go":{"type":"api","key":"b"}}"#
+                .to_vec(),
+        ),
+        (
+            "opencode",
+            "duplicate-nested",
+            br#"{"opencode-go":{"type":"api","key":"a","metadata":{"x":1,"x":2}}}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "metadata-null",
+            br#"{"opencode-go":{"type":"api","key":"a","metadata":null}}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "metadata-not-object",
+            br#"{"opencode-go":{"type":"api","key":"a","metadata":["bad"]}}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "metadata-non-string-value",
+            br#"{"opencode-go":{"type":"api","key":"a","metadata":{"account":5}}}"#.to_vec(),
+        ),
+        ("opencode", "non-object", b"[]".to_vec()),
+        (
+            "opencode",
+            "oauth-entry",
+            br#"{"opencode-go":{"type":"oauth","access":"a","refresh":"r","expires":123}}"#
+                .to_vec(),
+        ),
+        (
+            "opencode",
+            "pi-api-key-entry",
+            br#"{"opencode-go":{"type":"api_key","key":"old"}}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "missing-key",
+            br#"{"opencode-go":{"type":"api"}}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "non-string-key",
+            br#"{"opencode-go":{"type":"api","key":5}}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "non-object-entry",
+            br#"{"opencode-go":"bad"}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "null-entry",
+            br#"{"opencode-go":null}"#.to_vec(),
+        ),
+        (
+            "opencode",
+            "invalid-utf8",
+            b"{\"opencode-go\":{\"type\":\"api\",\"key\":\"\xff\"}}".to_vec(),
+        ),
+        (
+            "opencode",
+            "nul-byte",
+            b"{\"opencode-go\":{\"type\":\"api\",\"key\":\"a\x00b\"}}".to_vec(),
+        ),
+    ];
+    for (client, name, raw) in cases {
+        let (_tmp, home) = fresh_home();
+        let path = if client == "token_bar" {
+            make_token_bar_raw(&home, &raw)
+        } else {
+            make_opencode_raw(&home, &raw)
+        };
+        let before = tree_state(path.parent().unwrap());
+        let report = apply(&home, "sk-fabricated-new-malformed");
+        assert_eq!(report.result, ReportResult::Failed, "{client}/{name}");
+        assert_eq!(report.exit_code, 1, "{client}/{name}");
+        assert_client(&report, client, Status::Failed, Reason::CorruptJson);
+        assert_eq!(
+            tree_state(path.parent().unwrap()),
+            before,
+            "{client}/{name}"
+        );
+        assert!(!report_json(&report).contains("sk-fabricated-new-malformed"));
+    }
+}
+
+#[test]
+fn new_client_path_components_reject_symlinks_without_outside_writes() {
+    let cases = [
+        "token-config-dir",
+        "token-leaf-dir",
+        "token-file",
+        "opencode-local-dir",
+        "opencode-share-dir",
+        "opencode-leaf-dir",
+        "opencode-file",
+    ];
+    for case in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let client = if case.starts_with("token") {
+            "token_bar"
+        } else {
+            "opencode"
+        };
+        if client == "token_bar" {
+            let sentinel = outside.join("credentials.json");
+            fs::write(&sentinel, br#"{"opencodeGoKey":"outside"}"#).unwrap();
+            let target_dir = outside.join("token-bar");
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::write(
+                target_dir.join("credentials.json"),
+                br#"{"opencodeGoKey":"outside"}"#,
+            )
+            .unwrap();
+            match case {
+                "token-config-dir" => {
+                    symlink(&outside, home.join(".config")).unwrap();
+                }
+                "token-leaf-dir" => {
+                    fs::create_dir_all(home.join(".config")).unwrap();
+                    symlink(&target_dir, home.join(".config").join("token-bar")).unwrap();
+                }
+                _ => {
+                    fs::create_dir_all(token_bar_dir(&home)).unwrap();
+                    symlink(&sentinel, token_bar_credentials(&home)).unwrap();
+                }
+            }
+        } else {
+            let sentinel = outside.join("auth.json");
+            fs::write(
+                &sentinel,
+                br#"{"opencode-go":{"type":"api","key":"outside"}}"#,
+            )
+            .unwrap();
+            let target_dir = outside.join("opencode");
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::write(
+                target_dir.join("auth.json"),
+                br#"{"opencode-go":{"type":"api","key":"outside"}}"#,
+            )
+            .unwrap();
+            match case {
+                "opencode-local-dir" => {
+                    symlink(&outside, home.join(".local")).unwrap();
+                }
+                "opencode-share-dir" => {
+                    fs::create_dir_all(home.join(".local")).unwrap();
+                    symlink(&outside, home.join(".local").join("share")).unwrap();
+                }
+                "opencode-leaf-dir" => {
+                    fs::create_dir_all(home.join(".local").join("share")).unwrap();
+                    symlink(
+                        &target_dir,
+                        home.join(".local").join("share").join("opencode"),
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    fs::create_dir_all(opencode_dir(&home)).unwrap();
+                    symlink(&sentinel, opencode_auth(&home)).unwrap();
+                }
+            }
+        }
+        let home_before = tree_state(&home);
+        let outside_before = tree_state(&outside);
+        let report = apply(&home, "sk-fabricated-new-link");
+        assert_eq!(report.result, ReportResult::Failed, "{case}");
+        assert_client(&report, client, Status::Failed, Reason::SymlinkRefused);
+        assert_eq!(tree_state(&home), home_before, "{case}");
+        assert_eq!(tree_state(&outside), outside_before, "{case}");
+    }
+}
+
+#[test]
+fn new_client_non_regular_and_size_limits_are_refused() {
+    {
+        let (_tmp, home) = fresh_home();
+        fs::create_dir_all(token_bar_credentials(&home)).unwrap();
+        fs::create_dir_all(opencode_auth(&home)).unwrap();
+        let before = tree_state(&home);
+        let report = apply(&home, "sk-fabricated-new-nonreg");
+        assert_eq!(report.result, ReportResult::Failed);
+        assert_client(&report, "token_bar", Status::Failed, Reason::NotRegularFile);
+        assert_client(&report, "opencode", Status::Failed, Reason::NotRegularFile);
+        assert_eq!(tree_state(&home), before);
+    }
+    {
+        let (_tmp, home) = fresh_home();
+        fs::write(home.join(".config"), b"not a directory").unwrap();
+        fs::write(home.join(".local"), b"not a directory").unwrap();
+        let before = tree_state(&home);
+        let report = apply(&home, "sk-fabricated-new-notdir");
+        assert_eq!(report.result, ReportResult::Failed);
+        assert_client(&report, "token_bar", Status::Failed, Reason::NotADirectory);
+        assert_client(&report, "opencode", Status::Failed, Reason::NotADirectory);
+        assert_eq!(tree_state(&home), before);
+    }
+    for client in ["token_bar", "opencode"] {
+        let (_tmp, home) = fresh_home();
+        let path = if client == "token_bar" {
+            make_token_bar_raw(&home, br#"{"padding":""#)
+        } else {
+            make_opencode_raw(&home, br#"{"padding":""#)
+        };
+        let mut raw = fs::read(&path).unwrap();
+        raw.resize(MAX_FILE_BYTES + 1, b'a');
+        fs::write(&path, &raw).unwrap();
+        let before = tree_state(path.parent().unwrap());
+        let report = apply(&home, "sk-fabricated-new-large");
+        assert_eq!(report.result, ReportResult::Failed, "{client}");
+        assert_client(&report, client, Status::Failed, Reason::FileTooLarge);
+        assert_eq!(tree_state(path.parent().unwrap()), before, "{client}");
+    }
+}
+
+#[test]
 fn size_boundaries_are_enforced_for_files_and_tokens() {
     {
         let (_tmp, home) = fresh_home();
