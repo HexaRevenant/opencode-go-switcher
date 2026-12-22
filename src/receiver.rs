@@ -112,7 +112,74 @@ pub enum Reason {
     FileTooLarge,
     #[serde(rename = "internal_error")]
     InternalError,
+    #[serde(rename = "unsupported_override")]
+    UnsupportedOverride,
+    #[serde(rename = "invalid_service_registration")]
+    InvalidServiceRegistration,
+    #[serde(rename = "unsafe_service_registration")]
+    UnsafeServiceRegistration,
+    #[serde(rename = "service_unavailable")]
+    ServiceUnavailable,
+    #[serde(rename = "service_mismatch")]
+    ServiceMismatch,
+    #[serde(rename = "service_protocol_error")]
+    ServiceProtocolError,
+    #[serde(rename = "credential_rejected")]
+    CredentialRejected,
+    #[serde(rename = "credential_conflict")]
+    CredentialConflict,
+    #[serde(rename = "activation_failed")]
+    ActivationFailed,
+    #[serde(rename = "credential_unverified")]
+    CredentialUnverified,
 }
+
+impl Reason {
+    /// Reasons accepted by the existing five-client receiver v2 report.
+    ///
+    /// Rune-only reason codes are returned by [`apply_rune`] in a
+    /// [`ClientReport`] but must not be accepted inside an old v2 [`Report`]
+    /// or [`Clients`] document.
+    pub fn is_legacy_v2(self) -> bool {
+        matches!(
+            self,
+            Reason::Updated
+                | Reason::SharedWithPi
+                | Reason::ProfileMissing
+                | Reason::LinkedToMissingPi
+                | Reason::CorruptJson
+                | Reason::CorruptEnv
+                | Reason::AmbiguousCredential
+                | Reason::AmbiguousEnvKey
+                | Reason::SymlinkRefused
+                | Reason::UnsupportedCustomHome
+                | Reason::ConfigInvalid
+                | Reason::SharedProfileFailed
+                | Reason::NotAttempted
+                | Reason::ReadFailed
+                | Reason::WriteFailed
+                | Reason::NotADirectory
+                | Reason::NotRegularFile
+                | Reason::FileTooLarge
+                | Reason::InternalError
+        )
+    }
+}
+
+fn deserialize_v2_client<'de, D>(deserializer: D) -> Result<ClientReport, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let client = ClientReport::deserialize(deserializer)?;
+    if client.reason.is_legacy_v2() {
+        Ok(client)
+    } else {
+        Err(de::Error::custom("unknown reason"))
+    }
+}
+
+pub mod rune;
+pub use rune::apply_rune;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,10 +191,15 @@ pub struct ClientReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clients {
+    #[serde(deserialize_with = "deserialize_v2_client")]
     pub pi: ClientReport,
+    #[serde(deserialize_with = "deserialize_v2_client")]
     pub gentle_shell: ClientReport,
+    #[serde(deserialize_with = "deserialize_v2_client")]
     pub hermes: ClientReport,
+    #[serde(deserialize_with = "deserialize_v2_client")]
     pub token_bar: ClientReport,
+    #[serde(deserialize_with = "deserialize_v2_client")]
     pub opencode: ClientReport,
 }
 
@@ -162,6 +234,9 @@ impl Report {
             &self.clients.token_bar,
             &self.clients.opencode,
         ];
+        if clients.iter().any(|client| !client.reason.is_legacy_v2()) {
+            return false;
+        }
         if self.result == ReportResult::InvalidInput {
             return clients.iter().all(|client| {
                 client.status == Status::Skipped && client.reason == Reason::NotAttempted

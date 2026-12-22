@@ -281,6 +281,16 @@ fn receiver_reason_text(reason: Reason) -> &'static str {
         Reason::NotRegularFile => "not a regular file",
         Reason::FileTooLarge => "file too large",
         Reason::InternalError => "internal error",
+        Reason::UnsupportedOverride => "unsupported override",
+        Reason::InvalidServiceRegistration => "invalid service registration",
+        Reason::UnsafeServiceRegistration => "unsafe service registration",
+        Reason::ServiceUnavailable => "service unavailable",
+        Reason::ServiceMismatch => "service mismatch",
+        Reason::ServiceProtocolError => "service protocol error",
+        Reason::CredentialRejected => "credential rejected",
+        Reason::CredentialConflict => "credential conflict",
+        Reason::ActivationFailed => "activation failed",
+        Reason::CredentialUnverified => "credential unverified",
     }
 }
 

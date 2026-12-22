@@ -714,9 +714,11 @@ name = "opencode-go-switcher"
 version = "0.1.0"
 dependencies = [
  "gtk",
+ "libc",
  "secret-service",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "wait-timeout",
  "zeroize",
