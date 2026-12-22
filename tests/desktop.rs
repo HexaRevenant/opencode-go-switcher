@@ -2564,15 +2564,15 @@ fn six_device_results_use_available_height_without_clipping_and_collapse_when_cl
             let clients = Clients {
                 pi: client(Status::Updated, Reason::Updated),
                 gentle_shell: client(Status::Updated, Reason::Updated),
-                hermes: client(Status::Updated, Reason::Updated),
-                token_bar: client(Status::Updated, Reason::Updated),
-                opencode: client(Status::Updated, Reason::Updated),
-                rune: client(Status::Skipped, Reason::ProfileMissing),
+                hermes: client(Status::Failed, Reason::InvalidServiceRegistration),
+                token_bar: client(Status::Failed, Reason::InvalidServiceRegistration),
+                opencode: client(Status::Failed, Reason::InvalidServiceRegistration),
+                rune: client(Status::Failed, Reason::InvalidServiceRegistration),
             };
             devices.push(device_result(
                 id,
                 FleetResult::Partial,
-                DeviceReason::ClientSkipped,
+                DeviceReason::ClientFailed,
                 if id == DeviceId::Legion {
                     Transport::Local
                 } else {
@@ -2614,9 +2614,12 @@ fn six_device_results_use_available_height_without_clipping_and_collapse_when_cl
         let settle_layout = || {
             pump_for(
                 || {
+                    let width = app.results_grid.allocation().width();
+                    let needed = app.results_grid.preferred_height_for_width(width).1;
                     app.results_grid
                         .child_at(0, 6)
                         .is_some_and(|cell| cell.allocation().height() > 1)
+                        && results_viewport.allocation().height() >= needed
                 },
                 Duration::from_millis(2000),
             );
@@ -2663,6 +2666,22 @@ fn six_device_results_use_available_height_without_clipping_and_collapse_when_cl
             assert!(
                 last_result_bottom <= viewport_height,
                 "viewport height {viewport_height} must include sixth result bottom {last_result_bottom} at {expected_size:?}"
+            );
+            let required_height = app
+                .results_grid
+                .preferred_height_for_width(app.results_grid.allocation().width())
+                .1;
+            assert!(
+                scroller.allocation().height() >= required_height
+                    && scroller.allocation().height() <= required_height + 24,
+                "results scroller height {} must track required height {required_height} at {expected_size:?}",
+                scroller.allocation().height()
+            );
+            assert!(
+                scroller.vadjustment().upper() <= scroller.vadjustment().page_size() + 1.0,
+                "results rows must not require inner vertical scrolling at {expected_size:?}: upper {} page {}",
+                scroller.vadjustment().upper(),
+                scroller.vadjustment().page_size()
             );
             assert!(
                 scroller.hadjustment().upper() > scroller.hadjustment().page_size()
@@ -2739,10 +2758,24 @@ fn six_device_results_use_available_height_without_clipping_and_collapse_when_cl
             "restart guidance must stay close below the table at 1800x1000: restart {restart_y}, table bottom {last_result_bottom}"
         );
 
+        let wide_viewport_width = results_viewport.allocation().width();
+        app.window.resize(1366, 768);
+        pump_until(
+            || app.window.size() == (1366, 768),
+            "intermediate window size",
+        );
+        pump_for(
+            || results_viewport.allocation().width() < wide_viewport_width,
+            Duration::from_millis(2000),
+        );
+        settle_layout();
+        assert_geometry((1366, 768));
+        let intermediate_viewport_width = results_viewport.allocation().width();
+
         app.window.resize(1040, 700);
         pump_until(|| app.window.size() == (1040, 700), "narrow window size");
         pump_for(
-            || results_viewport.allocation().width() < 1000,
+            || results_viewport.allocation().width() < intermediate_viewport_width,
             Duration::from_millis(2000),
         );
         settle_layout();
@@ -2762,6 +2795,16 @@ fn six_device_results_use_available_height_without_clipping_and_collapse_when_cl
 
         let populated_frame_height = results_frame.allocation().height();
         let populated_scroller_height = results_scroller.allocation().height();
+
+        app.window.resize(1800, 1000);
+        pump_until(|| app.window.size() == (1800, 1000), "wide return size");
+        pump_for(
+            || results_viewport.allocation().width() >= wide_viewport_width,
+            Duration::from_millis(2000),
+        );
+        settle_layout();
+        assert_geometry((1800, 1000));
+
         app.select_all_check.clicked();
         pump_until(
             || {

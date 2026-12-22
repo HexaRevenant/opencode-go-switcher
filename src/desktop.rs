@@ -601,6 +601,12 @@ fn build_widgets() -> Widgets {
     results_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     results_scroller.set_propagate_natural_height(true);
     results_scroller.add(&results_grid);
+    let scroller_weak = results_scroller.downgrade();
+    results_grid.connect_size_allocate(move |grid, allocation| {
+        if let Some(scroller) = scroller_weak.upgrade() {
+            update_results_height(grid, &scroller, allocation.width());
+        }
+    });
     results_box.pack_start(&results_scroller, false, false, 0);
     let result_restart = label("");
     results_box.pack_start(&result_restart, false, false, 0);
@@ -936,11 +942,25 @@ fn sync_keyring_visibility_from_state(shared: &Rc<RefCell<State>>, widgets: &Wid
     apply_keyring_visibility(widgets, error);
 }
 
+fn update_results_height(grid: &gtk::Grid, scroller: &gtk::ScrolledWindow, width: i32) {
+    let height = if grid.children().is_empty() {
+        -1
+    } else {
+        grid.preferred_height_for_width(width.max(1)).1
+    };
+    if scroller.max_content_height() != height {
+        scroller.set_max_content_height(height);
+        scroller.queue_resize();
+    }
+}
+
 fn set_results_expanded(widgets: &Widgets, expanded: bool) {
     if expanded {
-        let width = widgets.results_grid.allocation().width().max(1);
-        let height = widgets.results_grid.preferred_height_for_width(width).1;
-        widgets.results_scroller.set_max_content_height(height);
+        update_results_height(
+            &widgets.results_grid,
+            &widgets.results_scroller,
+            widgets.results_grid.allocation().width(),
+        );
     } else {
         widgets.results_scroller.set_max_content_height(-1);
     }
