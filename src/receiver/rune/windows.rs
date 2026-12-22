@@ -196,7 +196,8 @@ mod native {
                 &local_ip,
                 local.port(),
             )? {
-                true => return Ok(()),
+                true if crate::receiver::windows::process_has_current_user(pid) => return Ok(()),
+                true => return Err(Reason::ServiceUnavailable),
                 false => {}
             }
             let now = Instant::now();

@@ -645,10 +645,7 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), Reason> {
 #[cfg(windows)]
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), Reason> {
     let parent = path.parent().ok_or(Reason::WriteFailed)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".tmp-")
-        .tempfile_in(parent)
-        .map_err(|_| Reason::WriteFailed)?;
+    let mut temp = windows::create_private_temp(parent)?;
     temp.as_file_mut()
         .write_all(content)
         .map_err(|_| Reason::WriteFailed)?;
@@ -662,6 +659,9 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), Reason> {
         }
     }
     temp.persist(path).map_err(|_| Reason::WriteFailed)?;
+    if !windows::open_read_no_follow(path)?.is_some_and(|file| windows::handle_is_private(&file)) {
+        return Err(Reason::WriteFailed);
+    }
     Ok(())
 }
 

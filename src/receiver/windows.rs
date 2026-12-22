@@ -111,16 +111,25 @@ mod native {
         validate_local_absolute_syntax,
     };
     use crate::receiver::Reason;
-    use std::ffi::OsString;
+    use std::ffi::{c_void, OsString};
     use std::fs::{self, File, Metadata, OpenOptions};
     use std::io::ErrorKind;
-    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_FLAG_OPEN_REPARSE_POINT};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetDriveTypeW, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
     const DRIVE_FIXED: u32 = 3;
@@ -365,11 +374,174 @@ mod native {
         }
         false
     }
+    type Sid = [u64; 9];
+    fn sid_ptr(sid: &Sid) -> PSID {
+        sid.as_ptr() as PSID
+    }
+    fn require(ok: bool) -> Option<()> {
+        ok.then_some(())
+    }
+    fn token_sid(token: HANDLE) -> Option<Sid> {
+        let mut user = [0u64; 16];
+        let mut needed = 0u32;
+        let length = std::mem::size_of_val(&user) as u32;
+        let ptr = user.as_mut_ptr().cast();
+        let ok = unsafe { GetTokenInformation(token, TokenUser, ptr, length, &mut needed) };
+        require(ok != 0 && needed <= length)?;
+        let sid = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
+        require(!sid.is_null() && unsafe { IsValidSid(sid) } != 0)?;
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        require(sid_len > 0 && sid_len <= SECURITY_MAX_SID_SIZE as usize)?;
+        let mut data: Sid = [0; 9];
+        unsafe {
+            std::ptr::copy_nonoverlapping(sid.cast::<u8>(), data.as_mut_ptr().cast(), sid_len);
+        }
+        Some(data)
+    }
+    fn current_user_sid() -> Option<Sid> {
+        let mut token: HANDLE = null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        require(opened != 0)?;
+        let sid = token_sid(token);
+        unsafe { CloseHandle(token) };
+        sid
+    }
+    fn trusted(sid: PSID, user: PSID) -> bool {
+        (unsafe { EqualSid(sid, user) != 0 })
+            || unsafe { IsWellKnownSid(sid, WinLocalSystemSid) != 0 }
+            || unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 }
+    }
+    fn file_sd(handle: HANDLE) -> Option<Vec<u64>> {
+        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut needed = 0u32;
+        let first = unsafe { GetKernelObjectSecurity(handle, info, null_mut(), 0, &mut needed) };
+        require(first == 0 && needed > 0 && needed <= 65536)?;
+        let mut storage = vec![0u64; (needed as usize).div_ceil(8)];
+        let length = (storage.len() * 8) as u32;
+        let ptr = storage.as_mut_ptr().cast();
+        let ok = unsafe { GetKernelObjectSecurity(handle, info, ptr, length, &mut needed) };
+        require(ok != 0 && needed <= length)?;
+        Some(storage)
+    }
+    fn file_handle_is_private(handle: HANDLE) -> Option<bool> {
+        let user = current_user_sid()?;
+        let storage = file_sd(handle)?;
+        let user = sid_ptr(&user);
+        let sd = storage.as_ptr() as PSECURITY_DESCRIPTOR;
+        require(unsafe { IsValidSecurityDescriptor(sd) } != 0)?;
+        let mut owner: PSID = null_mut();
+        let mut defaulted = 0i32;
+        let ok = unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) };
+        require(ok != 0)?;
+        require(!owner.is_null() && unsafe { IsValidSid(owner) } != 0)?;
+        require(unsafe { EqualSid(owner, user) } != 0)?;
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = null_mut();
+        let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+        require(ok != 0 && present != 0 && !dacl.is_null())?;
+        require(unsafe { IsValidAcl(dacl) } != 0)?;
+        let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        let info_len = std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32;
+        let info_ptr = (&mut info as *mut ACL_SIZE_INFORMATION).cast();
+        require(unsafe { GetAclInformation(dacl, info_ptr, info_len, AclSizeInformation) } != 0)?;
+        let mut user_allowed = false;
+        for index in 0..info.AceCount {
+            let mut raw: *mut c_void = null_mut();
+            require(unsafe { GetAce(dacl, index, &mut raw) } != 0 && !raw.is_null())?;
+            let header = raw.cast::<ACE_HEADER>();
+            let (kind, size) = unsafe { ((*header).AceType, (*header).AceSize as usize) };
+            require(kind == 0 && size >= 16 && size <= info.AclBytesInUse as usize)?;
+            let sid = unsafe { raw.cast::<u8>().add(8).cast::<c_void>() };
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            require(sid_len > 0 && sid_len + 8 <= size && unsafe { IsValidSid(sid) } != 0)?;
+            require(trusted(sid, user))?;
+            if unsafe { EqualSid(sid, user) } != 0 {
+                user_allowed = true;
+            }
+        }
+        Some(user_allowed)
+    }
+    pub(crate) fn handle_is_private(file: &File) -> bool {
+        file_handle_is_private(file.as_raw_handle() as HANDLE).unwrap_or(false)
+    }
+    fn process_sid(pid: u32) -> Option<Sid> {
+        require(pid != 0)?;
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        require(!process.is_null())?;
+        let mut token: HANDLE = null_mut();
+        let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+        unsafe { CloseHandle(process) };
+        require(opened != 0)?;
+        let sid = token_sid(token);
+        unsafe { CloseHandle(token) };
+        sid
+    }
+    pub(crate) fn process_has_current_user(pid: u32) -> bool {
+        process_sid(pid)
+            .zip(current_user_sid())
+            .is_some_and(|(peer, current)| unsafe {
+                EqualSid(sid_ptr(&peer), sid_ptr(&current)) != 0
+            })
+    }
+    fn private_security(user: &Sid) -> Option<(SECURITY_DESCRIPTOR, Vec<u64>)> {
+        let sid = sid_ptr(user);
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        require(sid_len > 0 && sid_len <= SECURITY_MAX_SID_SIZE as usize)?;
+        let ace_prefix = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
+        let acl_size = std::mem::size_of::<ACL>() + ace_prefix + sid_len;
+        let mut acl = vec![0u64; acl_size.div_ceil(8)];
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let sdp = &mut sd as *mut _ as PSECURITY_DESCRIPTOR;
+        let acl_ptr: *mut ACL = acl.as_mut_ptr().cast();
+        unsafe {
+            require(InitializeAcl(acl_ptr, acl_size as u32, ACL_REVISION) != 0)?;
+            require(AddAccessAllowedAce(acl_ptr, ACL_REVISION, 0x001f01ff, sid) != 0)?;
+            require(InitializeSecurityDescriptor(sdp, 1) != 0)?;
+            require(SetSecurityDescriptorOwner(sdp, sid, 0) != 0)?;
+            require(SetSecurityDescriptorDacl(sdp, 1, acl_ptr, 0) != 0)?;
+            require(SetSecurityDescriptorControl(sdp, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0)?;
+        }
+        Some((sd, acl))
+    }
+
+    pub(crate) fn create_private_temp(parent: &Path) -> Result<tempfile::NamedTempFile, Reason> {
+        let user = current_user_sid().ok_or(Reason::WriteFailed)?;
+        let (sd, _acl) = private_security(&user).ok_or(Reason::WriteFailed)?;
+        let temp = tempfile::Builder::new()
+            .prefix(".tmp-")
+            .make_in(parent, |path| {
+                let attrs = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: &sd as *const _ as *mut c_void,
+                    bInheritHandle: 0,
+                };
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+                let handle = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        &attrs,
+                        CREATE_NEW,
+                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT,
+                        null_mut(),
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+            })
+            .map_err(|_| Reason::WriteFailed)?;
+        require(handle_is_private(temp.as_file())).ok_or(Reason::WriteFailed)?;
+        Ok(temp)
+    }
 }
 
 #[cfg(windows)]
 pub(crate) use self::native::{
-    check_root_dir, current_profile_dir, is_reparse_metadata, is_safe_alias, open_read_no_follow,
+    check_root_dir, create_private_temp, current_profile_dir, handle_is_private,
+    is_reparse_metadata, is_safe_alias, open_read_no_follow, process_has_current_user,
     safe_absolute_dir_exists, validate_local_path_for_override,
 };
 

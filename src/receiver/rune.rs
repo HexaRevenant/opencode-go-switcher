@@ -464,6 +464,9 @@ fn read_private_registration(path: &Path) -> Result<Option<Vec<u8>>, Reason> {
     if metadata.len() > MAX_FILE_BYTES as u64 {
         return Err(Reason::FileTooLarge);
     }
+    if !super::windows::handle_is_private(&file) {
+        return Err(Reason::UnsafeServiceRegistration);
+    }
     let mut data = Vec::new();
     file.take((MAX_FILE_BYTES as u64) + 1)
         .read_to_end(&mut data)
