@@ -2614,12 +2614,19 @@ fn six_device_results_use_available_height_without_clipping_and_collapse_when_cl
         let settle_layout = || {
             pump_for(
                 || {
-                    let width = app.results_grid.allocation().width();
-                    let needed = app.results_grid.preferred_height_for_width(width).1;
-                    app.results_grid
-                        .child_at(0, 6)
-                        .is_some_and(|cell| cell.allocation().height() > 1)
+                    let viewport_width = results_viewport.allocation().width();
+                    let grid_width = app.results_grid.allocation().width();
+                    let needed = app.results_grid.preferred_height_for_width(grid_width).1;
+                    let scroller_height = results_scroller.allocation().height();
+                    viewport_width > 0
+                        && grid_width == viewport_width.max(760)
+                        && app
+                            .results_grid
+                            .child_at(0, 6)
+                            .is_some_and(|cell| cell.allocation().height() > 1)
                         && results_viewport.allocation().height() >= needed
+                        && scroller_height >= needed
+                        && scroller_height <= needed + 24
                 },
                 Duration::from_millis(2000),
             );
