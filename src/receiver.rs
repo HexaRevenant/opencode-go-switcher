@@ -353,6 +353,27 @@ pub fn valid_token(token: &str) -> bool {
 /// Returns the fixed typed report; rejected input and per-client failures
 /// never raise and never echo the token or filesystem paths.
 pub fn apply(home: &Path, token: &str) -> Report {
+    apply_with_rune_home(home, home, token)
+}
+
+/// Local fleet entry point: update the five file clients under `home`.
+///
+/// For an omitted local home (`process_default == true`), Rune receives the
+/// adapter's explicit process-home selector `Path::new("~")`: the adapter
+/// resolves that marker to the process home, honors an absolute
+/// `XDG_STATE_HOME`, and enforces OpenCode override checks without relying on
+/// lexical path equality. Explicit synthetic homes pass `false` and stay
+/// isolated from process state and services.
+pub(crate) fn apply_local(home: &Path, token: &str, process_default: bool) -> Report {
+    let rune_home = if process_default {
+        Path::new("~")
+    } else {
+        home
+    };
+    apply_with_rune_home(home, rune_home, token)
+}
+
+fn apply_with_rune_home(home: &Path, rune_home: &Path, token: &str) -> Report {
     if !valid_token(token) {
         return invalid_report();
     }
@@ -361,7 +382,7 @@ pub fn apply(home: &Path, token: &str) -> Report {
     let hermes_result = process_hermes(home, token);
     let token_bar_result = process_token_bar(home, token);
     let opencode_result = process_opencode(home, token);
-    let rune_result = rune::apply_rune(home, token);
+    let rune_result = rune::apply_rune(rune_home, token);
     build_report(Clients {
         pi: pi_result,
         gentle_shell: gentle_result,

@@ -10,7 +10,7 @@ use opencode_go_switcher::fleet::{
     SshCall, SshOutput, SshTransport, SystemSsh, Transport, TransportFailure, Usernames,
     MAX_REMOTE_REPORT_BYTES,
 };
-use opencode_go_switcher::receiver::{apply, Status};
+use opencode_go_switcher::receiver::{apply, Reason, Status};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -1151,6 +1151,116 @@ fn windows_77_and_macbook_neo_97_individual_and_together_with_own_usernames() {
         assert!(!call.remote_command.contains(token_both));
         assert_eq!(call.payload, payload(expected_token));
     }
+}
+
+#[test]
+fn process_default_xdg_child_probe() {
+    let Some(root) = std::env::var_os("OGS_FLEET_XDG_PROBE_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let home = root.join("home");
+    let explicit = root.join("explicit");
+    let service = root.join("xdg/opencode/service.json");
+    let addresses = ["192.168.1.149".to_string()];
+    let mut fake = FakeSsh::new(&[]);
+
+    let default = dispatch_with(
+        "sk-fabricated-xdg-default",
+        &["legion"],
+        None,
+        &DispatchOptions {
+            local_home: None,
+            local_addresses: Some(&addresses),
+        },
+        &mut fake,
+    );
+    assert_report_shape(&default);
+    assert_eq!(
+        (default.result, default.exit_code, default.ok),
+        (FleetResult::Partial, 4, false)
+    );
+    let device = &default.devices[0];
+    assert_eq!(device.transport, Transport::Local);
+    assert_eq!(
+        (device.result, device.reason),
+        (FleetResult::Partial, DeviceReason::ClientFailed)
+    );
+    assert_eq!(
+        (&device.clients.rune.status, &device.clients.rune.reason),
+        (&Status::Failed, &Reason::CorruptJson)
+    );
+    for client in [
+        &device.clients.pi,
+        &device.clients.gentle_shell,
+        &device.clients.hermes,
+        &device.clients.token_bar,
+        &device.clients.opencode,
+    ] {
+        assert_eq!(client.status, Status::Updated);
+    }
+    assert_all_clients(&home, "sk-fabricated-xdg-default");
+    assert!(!home.join(".local/state/opencode").exists());
+    assert_eq!(fs::read(&service).unwrap(), b"{broken");
+
+    let explicit_token = "sk-fabricated-xdg-explicit";
+    let explicit_report = dispatch_with(
+        explicit_token,
+        &["legion"],
+        None,
+        &DispatchOptions {
+            local_home: Some(&explicit),
+            local_addresses: Some(&addresses),
+        },
+        &mut fake,
+    );
+    assert_report_shape(&explicit_report);
+    let device = &explicit_report.devices[0];
+    assert_eq!(
+        (device.result, device.reason),
+        (FleetResult::Partial, DeviceReason::ClientSkipped)
+    );
+    assert_eq!(
+        (&device.clients.rune.status, &device.clients.rune.reason),
+        (&Status::Skipped, &Reason::ProfileMissing)
+    );
+    assert_clients_updated_without_rune(&explicit_report, 0);
+    assert_all_clients(&explicit, explicit_token);
+    assert_eq!(pi_key(&home), "sk-fabricated-xdg-default");
+    assert!(fake.calls.is_empty());
+    assert_eq!(fs::read(&service).unwrap(), b"{broken");
+}
+
+#[test]
+fn process_default_without_local_home_uses_external_xdg_rune_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("home");
+    let explicit = root.join("explicit");
+    make_profiles(&home, true, true, true, "sk-old");
+    make_profiles(&explicit, true, true, true, "sk-old");
+    let state = root.join("xdg/opencode");
+    fs::create_dir_all(&state).unwrap();
+    let service = state.join("service.json");
+    fs::write(&service, b"{broken").unwrap();
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", root.join("xdg"))
+        .env("OGS_FLEET_XDG_PROBE_ROOT", root)
+        .args([
+            "--exact",
+            "process_default_xdg_child_probe",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child probe failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

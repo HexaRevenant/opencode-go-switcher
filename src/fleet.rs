@@ -744,7 +744,7 @@ fn dispatch_local(target: &PlannedDevice, token: &str, local_home: Option<&Path>
     let Some(home) = resolve_local_home(local_home) else {
         return device_failure(target, Transport::Local, DeviceReason::LocalFailed);
     };
-    let report = receiver::apply(&home, token);
+    let report = receiver::apply_local(&home, token, local_home.is_none());
     match sanitize_typed_report(report) {
         Ok(clients) => device_from_clients(target, Transport::Local, clients),
         Err(()) => device_failure(target, Transport::Local, DeviceReason::LocalFailed),
