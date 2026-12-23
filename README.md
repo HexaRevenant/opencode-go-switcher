@@ -73,8 +73,13 @@ Selecting, adding, renaming, or updating an account never dispatches. Reloading 
 
 Restart Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune, including any running Hermes gateway or daemon (or open a new session), so they reload the credential from disk. Already-running sessions may keep the previous credential in memory until restarted; the app does not signal processes or verify live requests.
 
+## Windows local-only edition
+
+A native Windows x64 edition runs this same six-client switcher for the current Windows PC only, with Windows Credential Manager accounts, explicit selection and confirmation, and no GTK, Secret Service, fleet, SSH, or remote-host features. Build it with `cargo build --release --locked --offline --target x86_64-pc-windows-gnu`; see [docs/windows.md](docs/windows.md) for portable usage, limits, Rune requirements, and verification.
+
 ## Related docs
 
+- [docs/windows.md](docs/windows.md) — native Windows x64 local-only edition: build, portable use, Credential Manager accounts, explicit confirmation, per-client results, and limits.
 - [docs/fleet.md](docs/fleet.md) — fixed six-address / six-device inventory, SSH safety, direct `.77`/`.97` dispatch, and report contract.
 - [docs/profiles.md](docs/profiles.md) — exact Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune storage/service contract, precedence, receiver validation, and limitations.
 
