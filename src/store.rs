@@ -1,25 +1,39 @@
-//! Secret Service keyring store for named OpenCode Go token accounts.
+//! Named account stores for OpenCode Go token accounts.
 //!
-//! Every stored item is a real saved account identified by its opaque
-//! `slot` attribute and displayed under its editable item label. Legacy
-//! auto-generated labels, blank labels, and invalid labels map to stable
-//! neutral display names without rewriting existing items.
+//! On Linux with `desktop`, every stored item is a real saved account
+//! identified by its opaque `slot` attribute and displayed under its editable
+//! item label. Legacy auto-generated labels, blank labels, and invalid labels
+//! map to stable neutral display names without rewriting existing items.
+//! On Windows, this module re-exports the local-only
+//! [`WindowsCredentialStore`] backed by the Windows Credential Manager.
 
 use crate::receiver::valid_token;
+#[cfg(not(windows))]
 use secret_service::blocking::SecretService;
+#[cfg(not(windows))]
 use secret_service::EncryptionType;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+#[cfg(not(windows))]
+use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
+#[cfg(not(windows))]
 pub const SECRET_SCHEMA_NAME: &str = "org.opencode-go-switcher.tokens";
+#[cfg(not(windows))]
 pub const SCHEMA_ATTRIBUTE: &str = "xdg:schema";
+#[cfg(not(windows))]
 pub const SLOT_ATTRIBUTE: &str = "slot";
+#[cfg(not(windows))]
 pub const SECRET_CONTENT_TYPE: &str = "text/plain";
 pub const ACCOUNT_NAME_MAX_CHARS: usize = 200;
 
+#[cfg(not(windows))]
 const LEGACY_LABEL_PREFIX: &str = "OpenCode Go token slot ";
+#[cfg(not(windows))]
 const FALLBACK_NAME_PREFIX: &str = "Saved account ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +95,7 @@ pub fn normalize_account_name(name: &str) -> Result<String, NameProblem> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(not(windows))]
 fn is_legacy_auto_label(slot: &str, label: &str) -> bool {
     label.trim().strip_prefix(LEGACY_LABEL_PREFIX) == Some(slot)
 }
@@ -89,6 +104,7 @@ fn explicit_account_name(name: &str) -> Result<String, KeyringError> {
     normalize_account_name(name).map_err(|_| KeyringError::Failed)
 }
 
+#[cfg(not(windows))]
 fn classify_label(slot: &str, label: &str) -> Option<String> {
     let trimmed = label.trim();
     if trimmed.is_empty() || is_legacy_auto_label(slot, trimmed) {
@@ -109,6 +125,7 @@ fn ensure_unique_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(
         .map_or(Ok(()), |_| Err(KeyringError::Failed))
 }
 
+#[cfg(not(windows))]
 pub fn account_attributes(slot: &str) -> Vec<(&'static str, &str)> {
     vec![
         (SCHEMA_ATTRIBUTE, SECRET_SCHEMA_NAME),
@@ -125,11 +142,19 @@ pub enum KeyringError {
 
 impl std::fmt::Display for KeyringError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
+        #[cfg(windows)]
+        let message = match self {
+            KeyringError::Locked => "Windows Credential Manager is locked",
+            KeyringError::Unavailable => "Windows Credential Manager is unavailable",
+            KeyringError::Failed => "The credential store operation failed",
+        };
+        #[cfg(not(windows))]
+        let message = match self {
             KeyringError::Locked => "Secret Service keyring is locked",
             KeyringError::Unavailable => "Secret Service keyring is unavailable",
             KeyringError::Failed => "The keyring operation failed",
-        })
+        };
+        formatter.write_str(message)
     }
 }
 
@@ -142,6 +167,7 @@ pub struct StoredAccount {
     pub token: Zeroizing<String>,
 }
 
+#[cfg(not(windows))]
 pub struct KeyringItem {
     pub label: String,
     pub attributes: Vec<(String, String)>,
@@ -161,9 +187,14 @@ pub trait TokenStore {
         token: &str,
     ) -> Result<(), KeyringError>;
 
+    /// Rename an account without a stale-state check.
+    ///
+    /// Windows callers that hold a loaded snapshot must use
+    /// `WindowsCredentialStore::rename_account_checked` instead.
     fn rename_account(&mut self, slot: &str, name: &str) -> Result<(), KeyringError>;
 }
 
+#[cfg(not(windows))]
 pub trait KeyringBackend {
     fn store_secret(
         &mut self,
@@ -185,12 +216,15 @@ pub trait KeyringBackend {
     ) -> Result<(), KeyringError>;
 }
 
+#[cfg(not(windows))]
 pub struct SecretServiceStore<B: KeyringBackend = SystemKeyring> {
     backend: B,
 }
 
+#[cfg(not(windows))]
 pub struct SystemKeyring;
 
+#[cfg(not(windows))]
 impl SecretServiceStore<SystemKeyring> {
     pub fn new() -> Self {
         Self {
@@ -199,12 +233,14 @@ impl SecretServiceStore<SystemKeyring> {
     }
 }
 
+#[cfg(not(windows))]
 impl Default for SecretServiceStore<SystemKeyring> {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(windows))]
 struct RawAccount {
     slot: String,
     name: String,
@@ -213,6 +249,7 @@ struct RawAccount {
     token: Zeroizing<String>,
 }
 
+#[cfg(not(windows))]
 impl<B: KeyringBackend> SecretServiceStore<B> {
     pub fn with_backend(backend: B) -> Self {
         Self { backend }
@@ -329,6 +366,7 @@ impl<B: KeyringBackend> SecretServiceStore<B> {
     }
 }
 
+#[cfg(not(windows))]
 impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
     fn load_accounts(&mut self) -> Result<Vec<StoredAccount>, KeyringError> {
         let raw = self.raw_accounts()?;
@@ -404,6 +442,7 @@ impl<B: KeyringBackend> TokenStore for SecretServiceStore<B> {
     }
 }
 
+#[cfg(not(windows))]
 fn attribute_map<'a>(attributes: &[(&'static str, &'a str)]) -> HashMap<&'static str, &'a str> {
     attributes
         .iter()
@@ -411,6 +450,7 @@ fn attribute_map<'a>(attributes: &[(&'static str, &'a str)]) -> HashMap<&'static
         .collect()
 }
 
+#[cfg(not(windows))]
 fn classify(error: secret_service::Error) -> KeyringError {
     use secret_service::Error;
     match error {
@@ -422,6 +462,7 @@ fn classify(error: secret_service::Error) -> KeyringError {
     }
 }
 
+#[cfg(not(windows))]
 impl KeyringBackend for SystemKeyring {
     fn store_secret(
         &mut self,
@@ -503,3 +544,12 @@ impl KeyringBackend for SystemKeyring {
         item.set_label(label).map_err(classify)
     }
 }
+
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+pub use windows::{
+    SystemCredentialBackend, WindowsCredentialBackend, WindowsCredentialRecord,
+    WindowsCredentialStore, WINDOWS_ACCOUNT_COMMENT, WINDOWS_CREDENTIAL_PERSIST_LOCAL_MACHINE,
+    WINDOWS_CREDENTIAL_TYPE_GENERIC, WINDOWS_ENUMERATION_FILTER, WINDOWS_TARGET_PREFIX,
+};
