@@ -8,10 +8,11 @@ sent over SSH stdin and the conformance reference for the same protocol.
 Both update the stored OpenCode Go credential on one device for the existing
 Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune clients under a
 supplied home and emit the same fixed JSON report, exit codes, and per-client
-reasons. The Rust implementation is scoped to POSIX local updates; remote
-targets keep using `receiver.py` on their own Python runtime (including the
-Windows `USERPROFILE` home). Rune updates go through the registered,
-authenticated default local Rune service under the same home state policy.
+reasons. The Rust implementation runs local updates on POSIX (Linux
+controller) and on the current Windows user profile; remote targets keep using
+`receiver.py` on their own Python runtime (including the Windows `USERPROFILE`
+home). Rune updates go through the registered, authenticated default local Rune
+service under the same home state policy.
 
 ## Quick path (remote payload / reference CLI)
 
@@ -63,7 +64,9 @@ if report.is_consistent() && report.result == ReportResult::Updated {
 | API | Contract |
 |-----|----------|
 | `apply(home: &Path, token: &str) -> Report` | Validates `token` once, updates existing Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune clients under `home`, and returns the fixed typed report. Rejected input and per-client failures never raise and never echo tokens, paths, or raw error text. Rune is updated once in the valid path via its registered authenticated service; a synthetic home keeps Rune state isolated, while the process home honors an absolute `XDG_STATE_HOME` and refuses unsupported overrides. |
-| `apply_rune(home: &Path, token: &str) -> ClientReport` | Native Rune adapter for the registered authenticated default local Rune service (no subprocesses, environment secrets, or loopback fallback). Returns `skipped`/`profile_missing` when no registration exists or a fixed failure reason; a process-home call honors `XDG_STATE_HOME`. |
+| `apply_current_user(token: &str) -> Report` (Windows) | Local Windows entry point. Resolves the real current user profile directory from the current process token (never a foreign `HOME`/`USERPROFILE` override), validates local path safety before profile IO, then updates the same six clients under that profile. Uses the same report, partial status, token validation, and Rune process-home/XDG rules. |
+| `current_user_profile_dir() -> Option<PathBuf>` (Windows) | Returns the current process token's real user profile directory for callers that need the same resolved profile path. |
+| `apply_rune(home: &Path, token: &str) -> ClientReport` | Native Rune adapter for the registered authenticated default local Rune service (no subprocesses, environment secrets, or loopback fallback). Returns `skipped`/`profile_missing` when no registration exists or a fixed failure reason; a process-home call honors `XDG_STATE_HOME` (validated as a local absolute path on Windows). |
 | `valid_token(token: &str) -> bool` | Exact ASCII token format: 1–512 bytes from `A-Z a-z 0-9 . _ ~ + / : @ = -`. |
 | `Report`, `Clients`, `ClientReport` | Serde typed report with `schema` (`opencode-go-switcher.receiver.v3`), `ok`, `result`, `exit_code`, and `clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`, `rune`). `#[serde(deny_unknown_fields)]` rejects extra fields, receiver v2/v1 schemas, omitted/extra clients, unknown values, and Rune-only reasons in the five legacy fields. The `rune` field accepts only its own fixed reasons. |
 | `Schema`, `ReportResult`, `Status`, `Reason` | Typed enums for strict parsing by the fleet/SSH layer: fixed schema, results, statuses, and every per-client reason code listed below. Unknown values fail deserialization. |
@@ -75,6 +78,7 @@ if report.is_consistent() && report.result == ReportResult::Updated {
 | Use | Implementation | Notes |
 |-----|----------------|-------|
 | Local controller (Legion) | Rust `receiver::apply` | In-process POSIX local update; no Python on the controller; same report protocol. |
+| Local Windows PC | Rust `receiver::apply_current_user` | In-process Windows local update of the current user profile; no fleet, SSH, embedded Python, or Python runtime required; same report protocol. Other Windows devices remain remote `receiver.py` targets. |
 | Remote SSH targets | Embedded `receiver.py` on stdin | Self-contained remote Python payload (receiver v3); strict SSH dispatch sends the token line plus this payload. Also the conformance reference for the Rust implementation. |
 
 The Cargo package uses `serde` with derive, `serde_json` with `preserve_order`,
@@ -94,6 +98,15 @@ crates are not built.
 | OpenCode | `~/.local/share/opencode` directory | `~/.local/share/opencode/auth.json` entry `opencode-go` = `{"type":"api","key":"<token>"}` | OpenCode 1.19.6 uses `type: "api"` for provider `opencode-go`, not Pi's `api_key`. Other providers, fields, and compatible credential metadata are preserved; an existing OAuth, Pi-style, or malformed `opencode-go` entry is refused as `corrupt_json` and left untouched. |
 | Rune | Registered authenticated default local Rune service (`service.json` under `~/.local/state/opencode` or absolute `$XDG_STATE_HOME/opencode` for the process default) | Rune's own storage under service control, selected via the `opencode-go` integration and credential ID `cred_ogs_` + SHA-256 of `opencode-go-switcher:rune:v1\0` + token | Rune requires its installed, registered, authenticated default local service; this client does not edit Rune SQLite storage, list secrets, or replace credentials. It creates or activates only the deterministically identified OpenCode Go credential, preserves unrelated Rune credentials, and reports `skipped`/`profile_missing` when no registration exists. Registered credentials remain retained by Rune; a successful status means the selected credential changed, not that a live subscription/provider request was validated. |
 
+For the Windows Rust local receiver, the same profile directories live under
+the real current user profile resolved from the process token; the Python
+remote payload on Windows still resolves its `USERPROFILE` home. UNC or
+network-share paths, device namespace paths, non-fixed drives, relative paths,
+and reparse points (junctions/symlinks) are refused before profile IO,
+including the Rune registration path and an absolute `XDG_STATE_HOME` override.
+The exact Gentle Shell shared-Pi alias remains supported only when its reparse
+target resolves lexically to the already verified safe Pi profile path.
+
 The receiver updates only these OpenCode Go credentials. It does not edit Pi,
 Gentle Shell, Hermes, Token Bar preference values other than `opencodeGoKey`,
 OpenCode provider selection or other providers, Rune SQLite storage or other
@@ -102,7 +115,10 @@ Rune credentials, or OpenCode Zen
 Existing unrelated keys, comments, line endings, BOMs, nested preferences, and
 provider entries/metadata are preserved. Missing profile directories are never
 created; if an existing profile directory lacks its credential file, the file
-is created privately (`0600` on POSIX, inherited Windows ACLs).
+is created privately. POSIX writes use mode `0600`; the Windows Rust receiver
+creates the file with a protected private ACL owned by the current user,
+whereas the Python remote payload on Windows uses `mkstemp`/`os.replace` with
+best-effort `0600` and does not set or verify a Windows ACL.
 
 ## Safety and limitations
 
@@ -114,14 +130,24 @@ is created privately (`0600` on POSIX, inherited Windows ACLs).
   existing `opencode-go` entry must be compatible `type: "api"` with a string
   key (OAuth or malformed entries are refused). Corrupt or ambiguous inputs are
   refused and left untouched.
-- **No symlink redirection.** Symlinked profile directories, intermediate
-  parents (`~/.config`, `~/.local`, `share`, leaf profile directories), or
-  credential files are refused (`symlink_refused`), except a Gentle Shell alias
-  resolving exactly to the safe Pi profile, which is treated as shared without
-  writing through the link.
-- **Atomic private writes.** Writes use a same-directory temporary file, `0600`
-  permissions, fsync, and `os.replace`; failed writes clean up their temporary
-  file. Permissions of an existing target are restricted to `0600`.
+- **No symlink or reparse redirection.** Symlinked profile directories,
+  intermediate parents (`~/.config`, `~/.local`, `share`, leaf profile
+  directories), or credential files are refused (`symlink_refused`), including
+  Windows reparse points/junctions and remote/device path forms, except a
+  Gentle Shell alias resolving exactly to the safe Pi profile, which is treated
+  as shared without writing through the link.
+- **Atomic private writes.** POSIX writes (Rust and Python) use a same-directory
+  temporary file, `0600` permissions, fsync, and replacement; failed writes
+  clean up their temporary file. Permissions of an existing target are
+  restricted to `0600` on POSIX. The Windows Rust receiver creates the
+  same-directory temporary file with a protected private ACL owned by the
+  current user (only the current user is granted access), writes and syncs it,
+  replaces the target, verifies the resulting credential is owned by the
+  current user with a restrictive ACL allowing only the current user,
+  LocalSystem, and Administrators, and removes the temporary file on failure;
+  it does not inherit the directory ACL. The Python remote payload on Windows
+  uses `mkstemp`/`os.replace` with best-effort `0600` and does not set or
+  verify Windows ACLs.
 - **Shared/linked homes.** `--link` config and safe symlink aliases update Pi
   once and report Gentle Shell as `shared_with_pi`; a link with no Pi profile
   reports `linked_to_missing_pi`. `gentle-shell home import-pi` creates an
@@ -144,17 +170,31 @@ is created privately (`0600` on POSIX, inherited Windows ACLs).
   default local Rune service registration (`service.json` in the home's
   `~/.local/state/opencode` directory, or in an absolute `$XDG_STATE_HOME`
   `/opencode` directory for process-default runs; explicit synthetic homes
-  ignore process `XDG_STATE_HOME`). The registration must be a private regular
-  file owned by the user, point at loopback `127.0.0.1` or `[::1]` with an
-  explicit port, and include password, PID, and version metadata; unsafe or
-  malformed registrations fail closed without connecting.
+  ignore process `XDG_STATE_HOME`). The registration must be a regular file
+  that points at loopback `127.0.0.1` or `[::1]` with an explicit port and
+  includes password, PID, and version metadata; unsafe or malformed
+  registrations fail closed without connecting. On POSIX both implementations
+  require it to be owned by the current user and inaccessible to group/other.
+  The Windows Rust receiver requires it to be owned by the current user with a
+  restrictive ACL whose allowed ACEs are only the current user, LocalSystem,
+  and Administrators (and that allows the current user); the Python remote
+  payload on Windows does not enforce a Windows ACL check.
 - **Peer verification, no fallback.** Before sending authentication bytes, the
   adapter verifies the connected TCP peer belongs to the registered PID on
-  Linux (with bounded deadlines). Requests use one keep-alive connection to
-  `GET /api/info` (PID/version identity check), `GET /api/integration/opencode-go`,
-  and `POST /api/credential` or `POST /api/credential/:id/activate`. A missing
-  registration reports `skipped`/`profile_missing` (open Rune to register its
-  service); failures report fixed reasons such as `invalid_service_registration`,
+  Linux (with bounded deadlines). The Windows Rust receiver verifies it
+  natively via `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` and also requires
+  the registered PID's process token to have the same-user SID: the established
+  loopback IPv4/IPv6 row must match the exact reversed connected tuple (the
+  socket peer as row local, the socket local as row remote) and the registered
+  PID before any HTTP or Basic authorization is sent; missing, unknown, wrong
+  ownership, or a different user fails closed with `service_unavailable`. The
+  Python remote payload on Windows performs the TCP-table PID check without the
+  same-user SID check. Requests use one keep-alive connection to
+  `GET /api/info` (PID/version identity check),
+  `GET /api/integration/opencode-go`, and `POST /api/credential` or
+  `POST /api/credential/:id/activate`. A missing registration reports
+  `skipped`/`profile_missing` (open Rune to register its service); failures
+  report fixed reasons such as `invalid_service_registration`,
   `unsafe_service_registration`, `service_unavailable`, `service_mismatch`,
   `service_protocol_error`, `credential_rejected`, `credential_conflict`,
   `activation_failed`, or `credential_unverified`.
@@ -165,9 +205,12 @@ is created privately (`0600` on POSIX, inherited Windows ACLs).
   selection, or claims installation. Environment overrides
   (`OPENCODE_SERVER_URL`, or non-default `OPENCODE_*CHANNEL` values) fail closed
   as `unsupported_override` in process-default runs instead of bypassing the
-  registered service. A selected OpenCode Go credential in Rune is distinct
-  from OpenCode Console entries, external environment overrides, or provider
-  validity; success here is not live subscription/API validation.
+  registered service. On Windows a process-default `XDG_STATE_HOME` must be an
+  absolute local fixed-drive path; remote, device, relative, or reparse path
+  overrides fail closed before registration IO. A selected OpenCode Go
+  credential in Rune is distinct from OpenCode Console entries, external
+  environment overrides, or provider validity; success here is not live
+  subscription/API validation.
 
 ## Remote payload dispatch interface
 
@@ -208,6 +251,13 @@ never read or write a real home or real credentials:
 ```sh
 python3 -B -m unittest discover -s tests -p 'test_receiver.py' -v
 python3 -B -m unittest discover -s tests -p 'test_rune.py' -v
+CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
+  cargo build --locked --offline --target x86_64-pc-windows-gnu --no-default-features --lib
+CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
+  cargo test --locked --offline --target x86_64-pc-windows-gnu --no-default-features \
+  --test windows_receiver --no-run
+CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
+  cargo test --locked --offline --no-default-features --lib
 CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
   cargo test --no-default-features --test receiver
 CARGO_HOME=<prepared-public-cargo-home> PKG_CONFIG=/usr/bin/pkg-config \
