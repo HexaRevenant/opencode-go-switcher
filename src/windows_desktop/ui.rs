@@ -10,6 +10,7 @@ use super::model::{
     SystemApplyDispatch, CLIENT_NAMES, WINDOW_TITLE,
 };
 use crate::store::WindowsCredentialStore;
+use std::cell::RefCell;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -26,20 +27,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
     GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer, LoadCursorW, LoadImageW, MessageBoxW,
-    MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED, BS_GROUPBOX, BS_PUSHBUTTON,
-    EN_CHANGE, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON,
-    LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
-    LB_SETCURSEL, LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MINMAXINFO, MSG,
-    NONCLIENTMETRICSW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS,
-    SW_HIDE, SW_SHOW, WM_COMMAND, WM_DESTROY, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETFOCUS,
-    WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    BN_CLICKED, BS_GROUPBOX, BS_PUSHBUTTON, EN_CHANGE, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LR_DEFAULTCOLOR, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_YESNO, MINMAXINFO, MSG, NONCLIENTMETRICSW, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WM_SETICON,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use zeroize::Zeroize;
 
 pub const MIN_CLIENT_WIDTH: i32 = 960;
-pub const MIN_CLIENT_HEIGHT: i32 = 720;
+pub const MIN_CLIENT_HEIGHT: i32 = 680;
 pub const DEFAULT_CLIENT_WIDTH: i32 = 1160;
 pub const DEFAULT_CLIENT_HEIGHT: i32 = 780;
 
@@ -52,6 +54,17 @@ pub const ID_RENAME_BUTTON: i32 = 106;
 pub const ID_UPDATE_BUTTON: i32 = 107;
 pub const ID_APPLY_BUTTON: i32 = 108;
 pub const ID_RETRY_BUTTON: i32 = 109;
+pub const ID_FEEDBACK: i32 = 110;
+pub const ID_RESULT_SUMMARY: i32 = 111;
+pub const ID_RESULT_DETAIL: i32 = 112;
+pub const ID_RESULT_RESTART: i32 = 113;
+pub const ID_EMPTY_NOTE: i32 = 114;
+pub const ID_BANNER: i32 = 115;
+pub const ID_ACTIVE_SUMMARY: i32 = 116;
+pub const ID_FORM_MESSAGE: i32 = 117;
+
+pub const CLOSE_BLOCKED_TEXT: &str =
+    "Update in progress — wait for the result before closing this window.";
 
 const TIMER_ID: usize = 1;
 const CLASS_NAME: &str = "OpenCodeGoSwitcherLocalWindow";
@@ -201,13 +214,13 @@ pub fn compute_layout(width: i32, height: i32) -> Layout {
     let margin = 12;
     let gap = 12;
 
-    let banner = rect(margin, 8, width - margin * 2 - 108, 36);
-    let retry_button = rect(width - margin - 96, 10, 96, 28);
-    let header = rect(margin, 52, width - margin * 2, 20);
-    let subtitle = rect(margin, 74, width - margin * 2, 34);
-    let main_y = 114;
-    let footer_y = height - 12 - 44;
-    let main_bottom = footer_y - 8;
+    let banner = rect(margin, 6, width - margin * 2 - 108, 36);
+    let retry_button = rect(width - margin - 96, 8, 96, 28);
+    let header = rect(margin, 46, width - margin * 2, 18);
+    let subtitle = rect(margin, 66, width - margin * 2, 36);
+    let main_y = 108;
+    let footer_y = height - 10 - 44;
+    let main_bottom = footer_y - 6;
     let main_h = (main_bottom - main_y).max(0);
 
     let inner_w = width - margin * 2;
@@ -216,8 +229,8 @@ pub fn compute_layout(width: i32, height: i32) -> Layout {
     let left_x = margin;
     let right_x = left_x + left_w + gap;
 
-    let add_h = 206;
-    let actions_h = 184;
+    let add_h = 232;
+    let actions_h = 144;
     let add_group = rect(left_x, main_y, left_w, add_h);
     let accounts_group = rect(
         left_x,
@@ -233,51 +246,51 @@ pub fn compute_layout(width: i32, height: i32) -> Layout {
     let name_edit = rect(left_inner_x, add_group.top + 38, left_inner_w, 24);
     let token_label = rect(left_inner_x, add_group.top + 68, left_inner_w, 16);
     let token_edit = rect(left_inner_x, add_group.top + 84, left_inner_w, 24);
-    let token_note = rect(left_inner_x, add_group.top + 112, left_inner_w, 18);
-    let form_message = rect(left_inner_x, add_group.top + 132, left_inner_w, 38);
-    let add_button = rect(left_inner_x, add_group.top + 176, 120, 26);
+    let token_note = rect(left_inner_x, add_group.top + 112, left_inner_w, 44);
+    let form_message = rect(left_inner_x, add_group.top + 160, left_inner_w, 36);
+    let add_button = rect(left_inner_x, add_group.top + 200, 120, 26);
 
-    let active_summary = rect(left_inner_x, accounts_group.top + 22, left_inner_w, 18);
-    let empty_note = rect(left_inner_x, accounts_group.top + 42, left_inner_w, 18);
+    let active_summary = rect(left_inner_x, accounts_group.top + 20, left_inner_w, 30);
     let account_list = rect(
         left_inner_x,
-        accounts_group.top + 64,
+        accounts_group.top + 54,
         left_inner_w,
-        (accounts_group.height() - 64 - 8).max(0),
+        (accounts_group.height() - 54 - 8).max(0),
     );
+    let empty_note = account_list;
 
-    let rename_label = rect(left_inner_x, actions_group.top + 22, left_inner_w, 16);
-    let rename_edit = rect(left_inner_x, actions_group.top + 40, left_inner_w - 124, 24);
+    let rename_label = rect(left_inner_x, actions_group.top + 20, left_inner_w, 16);
+    let rename_edit = rect(left_inner_x, actions_group.top + 36, left_inner_w - 124, 24);
     let rename_button = rect(
         left_inner_x + left_inner_w - 112,
-        actions_group.top + 38,
+        actions_group.top + 34,
         112,
         28,
     );
-    let update_note = rect(left_inner_x, actions_group.top + 76, left_inner_w, 54);
-    let update_button = rect(left_inner_x, actions_group.top + 144, 150, 28);
+    let update_note = rect(left_inner_x, actions_group.top + 64, left_inner_w, 44);
+    let update_button = rect(left_inner_x, actions_group.top + 112, 150, 28);
 
     let results_group = rect(right_x, main_y, right_w, main_h);
     let result_inner_x = right_x + 12;
     let result_inner_w = (right_w - 24).max(0);
-    let result_summary = rect(result_inner_x, results_group.top + 22, result_inner_w, 44);
-    let result_detail = rect(result_inner_x, results_group.top + 68, result_inner_w, 56);
-    let result_header_client = rect(result_inner_x, results_group.top + 130, 108, 16);
+    let result_summary = rect(result_inner_x, results_group.top + 18, result_inner_w, 44);
+    let result_detail = rect(result_inner_x, results_group.top + 64, result_inner_w, 54);
+    let result_header_client = rect(result_inner_x, results_group.top + 122, 108, 16);
     let result_header_outcome = rect(
         result_inner_x + 116,
-        results_group.top + 130,
+        results_group.top + 122,
         (result_inner_w - 116).max(0),
         16,
     );
-    let rows_top = results_group.top + 150;
-    let restart_h = 56;
+    let rows_top = results_group.top + 140;
+    let restart_h = 48;
     let result_restart = rect(
         result_inner_x,
-        results_group.top + (results_group.height() - 12 - restart_h).max(0),
+        results_group.top + (results_group.height() - 10 - restart_h).max(0),
         result_inner_w,
         restart_h,
     );
-    let rows_bottom = (result_restart.top - 6).max(rows_top);
+    let rows_bottom = (result_restart.top - 4).max(rows_top);
     let row_h = ((rows_bottom - rows_top) / 6).max(44);
     let result_rows: [RowLayout; 6] = std::array::from_fn(|index| {
         let top = rows_top + index as i32 * row_h;
@@ -458,6 +471,7 @@ impl Drop for WindowState {
     }
 }
 
+// The manifest declares system-DPI awareness, matching this single startup DPI sample.
 fn window_scale() -> f32 {
     unsafe {
         let hdc = GetDC(std::ptr::null_mut());
@@ -546,7 +560,7 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         "STATIC",
         STORE_READY_TEXT,
         static_base,
-        0,
+        ID_BANNER,
     )?;
     let retry_button = create_control(
         hwnd,
@@ -614,7 +628,15 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         static_base,
         0,
     )?;
-    let form_message = create_control(hwnd, instance, font, "STATIC", "", static_base, 0)?;
+    let form_message = create_control(
+        hwnd,
+        instance,
+        font,
+        "STATIC",
+        "",
+        static_base,
+        ID_FORM_MESSAGE,
+    )?;
     let add_button = create_control(
         hwnd,
         instance,
@@ -640,7 +662,7 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         "STATIC",
         "Selected for Apply: none",
         static_base,
-        0,
+        ID_ACTIVE_SUMMARY,
     )?;
     let empty_note = create_control(
         hwnd,
@@ -649,7 +671,7 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         "STATIC",
         EMPTY_ACCOUNTS_TEXT,
         static_base,
-        0,
+        ID_EMPTY_NOTE,
     )?;
     let list_style =
         WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32;
@@ -724,7 +746,7 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         "STATIC",
         NO_RESULTS_SUMMARY,
         static_base,
-        0,
+        ID_RESULT_SUMMARY,
     )?;
     let result_detail = create_control(
         hwnd,
@@ -733,7 +755,7 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         "STATIC",
         NO_RESULTS_DETAIL,
         static_base,
-        0,
+        ID_RESULT_DETAIL,
     )?;
     let result_header_client =
         create_control(hwnd, instance, font, "STATIC", "Client", static_base, 0)?;
@@ -761,8 +783,16 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
             0,
         )?;
     }
-    let result_restart = create_control(hwnd, instance, font, "STATIC", "", static_base, 0)?;
-    let feedback = create_control(hwnd, instance, font, "STATIC", "", static_base, 0)?;
+    let result_restart = create_control(
+        hwnd,
+        instance,
+        font,
+        "STATIC",
+        "",
+        static_base,
+        ID_RESULT_RESTART,
+    )?;
+    let feedback = create_control(hwnd, instance, font, "STATIC", "", static_base, ID_FEEDBACK)?;
     let apply_button = create_control(
         hwnd,
         instance,
@@ -938,6 +968,10 @@ unsafe fn update_texts(state: &WindowState) {
     ShowWindow(
         controls.empty_note,
         if show_empty { SW_SHOW } else { SW_HIDE },
+    );
+    ShowWindow(
+        controls.account_list,
+        if show_empty { SW_HIDE } else { SW_SHOW },
     );
     let summary = state.model.selected_summary();
     set_text(controls.active_summary, &summary);
@@ -1128,17 +1162,26 @@ unsafe fn handle_rename(hwnd: HWND, state: &mut WindowState) {
     apply_effects(hwnd, state, effects);
 }
 
-unsafe fn handle_apply(hwnd: HWND, state: &mut WindowState) {
+unsafe fn prepare_apply(hwnd: HWND, state: &mut WindowState) -> Option<String> {
     let effects = state.model.click_apply();
     let open = effects.open_confirmation;
     apply_effects(hwnd, state, effects);
     if !open {
-        return;
+        return None;
     }
-    let Some(text) = state.model.confirmation_text() else {
-        return;
-    };
-    let text_w = wide(&text);
+    state.model.confirmation_text()
+}
+
+unsafe fn finish_apply(hwnd: HWND, state: &mut WindowState, accepted: bool) {
+    let effects = state.model.confirm_pending(accepted);
+    apply_effects(hwnd, state, effects);
+    if accepted {
+        start_dispatch_job(hwnd, state);
+    }
+}
+
+unsafe fn show_confirmation(hwnd: HWND, text: &str) -> bool {
+    let text_w = wide(text);
     let title_w = wide(CONFIRM_TITLE);
     let response = MessageBoxW(
         hwnd,
@@ -1146,12 +1189,7 @@ unsafe fn handle_apply(hwnd: HWND, state: &mut WindowState) {
         title_w.as_ptr(),
         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
     );
-    let accepted = response == windows_sys::Win32::UI::WindowsAndMessaging::IDYES;
-    let effects = state.model.confirm_pending(accepted);
-    apply_effects(hwnd, state, effects);
-    if accepted {
-        start_dispatch_job(hwnd, state);
-    }
+    response == windows_sys::Win32::UI::WindowsAndMessaging::IDYES
 }
 
 unsafe fn handle_list_change(hwnd: HWND, state: &mut WindowState) {
@@ -1184,7 +1222,6 @@ unsafe fn handle_command(hwnd: HWND, state: &mut WindowState, wparam: WPARAM) {
         ID_ADD_BUTTON if code == BN_CLICKED => handle_add(hwnd, state),
         ID_UPDATE_BUTTON if code == BN_CLICKED => handle_update(hwnd, state),
         ID_RENAME_BUTTON if code == BN_CLICKED => handle_rename(hwnd, state),
-        ID_APPLY_BUTTON if code == BN_CLICKED => handle_apply(hwnd, state),
         ID_RETRY_BUTTON if code == BN_CLICKED => {
             let effects = state.model.reload();
             apply_effects(hwnd, state, effects);
@@ -1232,18 +1269,98 @@ unsafe fn handle_minmax(hwnd: HWND, state: &WindowState, lparam: LPARAM) -> LRES
 
 unsafe fn dispatch_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCDESTROY {
-        let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+        let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState>;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if !pointer.is_null() {
-            drop(Box::from_raw(pointer));
+            let boxed = Box::from_raw(pointer);
+            let unborrowed = match boxed.try_borrow_mut() {
+                Ok(guard) => {
+                    drop(guard);
+                    true
+                }
+                Err(_) => false,
+            };
+            if unborrowed {
+                drop(boxed);
+            } else {
+                std::mem::forget(boxed);
+            }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState>;
     if pointer.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let state = &mut *pointer;
+    let cell = &*pointer;
+    if msg == WM_CLOSE {
+        let guard = match cell.try_borrow_mut() {
+            Ok(guard) => guard,
+            Err(_) => return 0,
+        };
+        if guard.model.is_running() {
+            set_text(guard.controls.feedback, CLOSE_BLOCKED_TEXT);
+            return 0;
+        }
+        drop(guard);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_COMMAND {
+        let id = (wparam & 0xffff) as i32;
+        let code = ((wparam >> 16) & 0xffff) as u32;
+        if id == ID_APPLY_BUTTON && code == BN_CLICKED {
+            let confirmation = {
+                let mut guard = match cell.try_borrow_mut() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        PostMessageW(hwnd, msg, wparam, lparam);
+                        return 0;
+                    }
+                };
+                if guard.destroyed {
+                    return 0;
+                }
+                prepare_apply(hwnd, &mut *guard)
+            };
+            if let Some(text) = confirmation {
+                let accepted = show_confirmation(hwnd, &text);
+                let mut guard = match cell.try_borrow_mut() {
+                    Ok(guard) => guard,
+                    Err(_) => return 0,
+                };
+                if guard.destroyed {
+                    return 0;
+                }
+                finish_apply(hwnd, &mut *guard, accepted);
+            }
+            return 0;
+        }
+    }
+    let mut guard = match cell.try_borrow_mut() {
+        Ok(guard) => guard,
+        Err(_) => {
+            if msg == WM_DESTROY {
+                PostQuitMessage(0);
+                return 0;
+            }
+            if msg == WM_SIZE || msg == WM_TIMER {
+                PostMessageW(hwnd, msg, wparam, lparam);
+                return 0;
+            }
+            if msg == WM_COMMAND {
+                let code = ((wparam >> 16) & 0xffff) as u32;
+                if code == BN_CLICKED || code == LBN_SELCHANGE {
+                    PostMessageW(hwnd, msg, wparam, lparam);
+                }
+                return 0;
+            }
+            if msg == WM_SETFOCUS || msg == WM_GETMINMAXINFO {
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+    };
+    let state = &mut *guard;
     match msg {
         WM_SIZE => {
             if !state.destroyed {
@@ -1370,6 +1487,33 @@ pub fn run_with(
             window_rect.bottom += 39;
         }
     }
+    let desired_w = window_rect.right - window_rect.left;
+    let desired_h = window_rect.bottom - window_rect.top;
+    let mut work = RECT::default();
+    let has_work = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work as *mut _ as *mut core::ffi::c_void,
+            0,
+        ) != 0
+            && work.right > work.left
+            && work.bottom > work.top
+    };
+    let (window_x, window_y, window_w, window_h) = if has_work {
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        let width = desired_w.min(work_w);
+        let height = desired_h.min(work_h);
+        (
+            work.left + (work_w - width) / 2,
+            work.top + (work_h - height) / 2,
+            width,
+            height,
+        )
+    } else {
+        (100, 100, desired_w, desired_h)
+    };
     let title = wide(WINDOW_TITLE);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1377,10 +1521,10 @@ pub fn run_with(
             class_name.as_ptr(),
             title.as_ptr(),
             style,
-            100,
-            100,
-            window_rect.right - window_rect.left,
-            window_rect.bottom - window_rect.top,
+            window_x,
+            window_y,
+            window_w,
+            window_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -1417,16 +1561,23 @@ pub fn run_with(
         active_run_id: None,
         timer_active: false,
     };
-    let pointer = Box::into_raw(Box::new(state));
-    unsafe {
+    let pointer = Box::into_raw(Box::new(RefCell::new(state)));
+    let cell = unsafe { &*pointer };
+    let focus_handle = unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
-        rebuild_account_list(&mut *pointer);
-        update_texts(&*pointer);
-        refresh_controls(&*pointer);
-        layout_controls(hwnd, &mut *pointer);
+        {
+            let mut guard = cell.borrow_mut();
+            rebuild_account_list(&mut *guard);
+            update_texts(&*guard);
+            refresh_controls(&*guard);
+            layout_controls(hwnd, &mut *guard);
+            guard.controls.name_edit
+        }
+    };
+    unsafe {
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
-        SetFocus((*pointer).controls.name_edit);
+        SetFocus(focus_handle);
     }
     let mut message: MSG = unsafe { std::mem::zeroed() };
     let mut error = false;
