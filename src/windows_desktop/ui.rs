@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     ReleaseDC, UpdateWindow, COLOR_BTNFACE, DEFAULT_GUI_FONT, HFONT, LOGPIXELSX,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
+use windows_sys::Win32::UI::Controls::{SetScrollInfo, EM_SETLIMITTEXT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -32,11 +32,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_GROUPBOX, BS_PUSHBUTTON, EN_CHANGE, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE,
     ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LR_DEFAULTCOLOR, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_YESNO, MINMAXINFO, MSG, NONCLIENTMETRICSW, SM_CXICON, SM_CXSMICON,
+    MB_ICONWARNING, MB_YESNO, MINMAXINFO, MSG, NONCLIENTMETRICSW, SBS_VERT, SB_BOTTOM, SB_CTL,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
+    SCROLLINFO, SC_CLOSE, SIF_PAGE, SIF_POS, SIF_RANGE, SM_CXICON, SM_CXSMICON, SM_CXVSCROLL,
     SM_CYICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WM_SETICON,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_COMMAND, WM_DESTROY, WM_GETMINMAXINFO, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT,
+    WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use zeroize::Zeroize;
 
@@ -62,9 +65,12 @@ pub const ID_EMPTY_NOTE: i32 = 114;
 pub const ID_BANNER: i32 = 115;
 pub const ID_ACTIVE_SUMMARY: i32 = 116;
 pub const ID_FORM_MESSAGE: i32 = 117;
+pub const ID_SCROLL_BAR: i32 = 118;
 
 pub const CLOSE_BLOCKED_TEXT: &str =
     "Update in progress — wait for the result before closing this window.";
+const CONFIRM_CLOSE_BLOCKED_TEXT: &str =
+    "Confirm or cancel the open dialog before closing this window.";
 
 const TIMER_ID: usize = 1;
 const CLASS_NAME: &str = "OpenCodeGoSwitcherLocalWindow";
@@ -445,6 +451,7 @@ struct Controls {
     result_restart: HWND,
     feedback: HWND,
     apply_button: HWND,
+    scroll_bar: HWND,
 }
 
 struct WindowState {
@@ -458,6 +465,8 @@ struct WindowState {
     receiver: Option<Receiver<DispatchOutcome>>,
     active_run_id: Option<u64>,
     timer_active: bool,
+    scroll_y: i32,
+    confirmation_open: bool,
 }
 
 impl Drop for WindowState {
@@ -802,6 +811,15 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         button_style,
         ID_APPLY_BUTTON,
     )?;
+    let scroll_bar = create_control(
+        hwnd,
+        instance,
+        font,
+        "SCROLLBAR",
+        "",
+        SBS_VERT as u32 | WS_TABSTOP,
+        ID_SCROLL_BAR,
+    )?;
 
     SendMessageW(name_edit, EM_SETLIMITTEXT, 1024, 0);
     SendMessageW(token_edit, EM_SETLIMITTEXT, 1024, 0);
@@ -840,6 +858,7 @@ unsafe fn build_controls(hwnd: HWND, instance: HINSTANCE, font: HFONT) -> Result
         result_restart,
         feedback,
         apply_button,
+        scroll_bar,
     })
 }
 
@@ -847,12 +866,12 @@ fn scaled(value: i32, scale: f32) -> i32 {
     (value as f32 * scale).round() as i32
 }
 
-unsafe fn move_control(hwnd: HWND, rect: RECT, scale: f32) {
+unsafe fn move_control(hwnd: HWND, rect: RECT, scale: f32, offset_y: i32) {
     if hwnd.is_null() {
         return;
     }
     let x = scaled(rect.left, scale);
-    let y = scaled(rect.top, scale);
+    let y = scaled(rect.top, scale) - offset_y;
     let width = scaled(rect.right - rect.left, scale);
     let height = scaled(rect.bottom - rect.top, scale);
     MoveWindow(hwnd, x, y, width.max(1), height.max(1), 1);
@@ -863,9 +882,26 @@ unsafe fn layout_controls(hwnd: HWND, state: &mut WindowState) {
     if GetClientRect(hwnd, &mut client) == 0 {
         return;
     }
-    let logical_w = (client.right as f32 / state.scale).round() as i32;
-    let logical_h = (client.bottom as f32 / state.scale).round() as i32;
-    let layout = compute_layout(logical_w, logical_h);
+    let visible_h = (client.bottom as f32 / state.scale).round() as i32;
+    let max_scroll = (MIN_CLIENT_HEIGHT - visible_h).max(0);
+    let needs_scroll = max_scroll > 0;
+    ShowWindow(
+        state.controls.scroll_bar,
+        if needs_scroll { SW_SHOW } else { SW_HIDE },
+    );
+    if !needs_scroll {
+        state.scroll_y = 0;
+    }
+    let scroll_y = state.scroll_y.clamp(0, max_scroll);
+    state.scroll_y = scroll_y;
+    let scrollbar_w = if needs_scroll {
+        GetSystemMetrics(SM_CXVSCROLL).max(1)
+    } else {
+        0
+    };
+    let logical_w = (((client.right - scrollbar_w).max(1)) as f32 / state.scale).round() as i32;
+    let layout = compute_layout(logical_w, visible_h);
+    let offset_y = scaled(scroll_y, state.scale);
     let controls = &state.controls;
     let pairs = [
         (controls.banner, layout.banner),
@@ -900,19 +936,68 @@ unsafe fn layout_controls(hwnd: HWND, state: &mut WindowState) {
         (controls.apply_button, layout.apply_button),
     ];
     for (hwnd_control, rect) in pairs {
-        move_control(hwnd_control, rect, state.scale);
+        move_control(hwnd_control, rect, state.scale, offset_y);
     }
     for index in 0..6 {
         move_control(
             controls.result_clients[index],
             layout.result_rows[index].client,
             state.scale,
+            offset_y,
         );
         move_control(
             controls.result_outcomes[index],
             layout.result_rows[index].outcome,
             state.scale,
+            offset_y,
         );
+    }
+    if needs_scroll {
+        let bar_w = GetSystemMetrics(SM_CXVSCROLL).max(1);
+        MoveWindow(
+            controls.scroll_bar,
+            client.right - bar_w,
+            0,
+            bar_w,
+            client.bottom.max(1),
+            1,
+        );
+        let info = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMin: 0,
+            nMax: MIN_CLIENT_HEIGHT - 1,
+            nPage: visible_h.max(1) as u32,
+            nPos: scroll_y,
+            nTrackPos: 0,
+        };
+        SetScrollInfo(controls.scroll_bar, SB_CTL, &info, 1);
+    }
+}
+
+unsafe fn handle_vscroll(hwnd: HWND, state: &mut WindowState, wparam: WPARAM) {
+    let code = (wparam & 0xffff) as i32;
+    let mut client = RECT::default();
+    if GetClientRect(hwnd, &mut client) == 0 {
+        return;
+    }
+    let visible_h = (client.bottom as f32 / state.scale).round() as i32;
+    let max_scroll = (MIN_CLIENT_HEIGHT - visible_h).max(0);
+    let current = state.scroll_y;
+    let next = match code {
+        SB_LINEUP => current - 24,
+        SB_LINEDOWN => current + 24,
+        SB_PAGEUP => current - visible_h.max(1),
+        SB_PAGEDOWN => current + visible_h.max(1),
+        SB_TOP => 0,
+        SB_BOTTOM => max_scroll,
+        SB_THUMBTRACK | SB_THUMBPOSITION => (wparam >> 16) as i32,
+        _ => current,
+    }
+    .clamp(0, max_scroll);
+    if next != state.scroll_y {
+        state.scroll_y = next;
+        layout_controls(hwnd, state);
     }
 }
 
@@ -1293,13 +1378,17 @@ unsafe fn dispatch_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let cell = &*pointer;
-    if msg == WM_CLOSE {
+    if msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_CLOSE as WPARAM) {
         let guard = match cell.try_borrow_mut() {
             Ok(guard) => guard,
             Err(_) => return 0,
         };
         if guard.model.is_running() {
             set_text(guard.controls.feedback, CLOSE_BLOCKED_TEXT);
+            return 0;
+        }
+        if guard.confirmation_open {
+            set_text(guard.controls.feedback, CONFIRM_CLOSE_BLOCKED_TEXT);
             return 0;
         }
         drop(guard);
@@ -1320,17 +1409,27 @@ unsafe fn dispatch_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if guard.destroyed {
                     return 0;
                 }
-                prepare_apply(hwnd, &mut *guard)
+                let text = prepare_apply(hwnd, &mut *guard);
+                guard.confirmation_open = text.is_some();
+                text
             };
             if let Some(text) = confirmation {
                 let accepted = show_confirmation(hwnd, &text);
-                let mut guard = match cell.try_borrow_mut() {
+                if IsWindow(hwnd) == 0 {
+                    return 0;
+                }
+                let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState>;
+                if current.is_null() || current != pointer {
+                    return 0;
+                }
+                let mut guard = match (&*current).try_borrow_mut() {
                     Ok(guard) => guard,
                     Err(_) => return 0,
                 };
                 if guard.destroyed {
                     return 0;
                 }
+                guard.confirmation_open = false;
                 finish_apply(hwnd, &mut *guard, accepted);
             }
             return 0;
@@ -1383,6 +1482,22 @@ unsafe fn dispatch_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             if state.timer_active && wparam == TIMER_ID {
                 poll_dispatch(hwnd, state);
             }
+            0
+        }
+        WM_VSCROLL => {
+            if lparam as HWND == state.controls.scroll_bar {
+                handle_vscroll(hwnd, state, wparam);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            if delta > 0 {
+                state.scroll_y -= 72;
+            } else if delta < 0 {
+                state.scroll_y += 72;
+            }
+            layout_controls(hwnd, state);
             0
         }
         WM_DESTROY => {
@@ -1560,6 +1675,8 @@ pub fn run_with(
         receiver: None,
         active_run_id: None,
         timer_active: false,
+        scroll_y: 0,
+        confirmation_open: false,
     };
     let pointer = Box::into_raw(Box::new(RefCell::new(state)));
     let cell = unsafe { &*pointer };
