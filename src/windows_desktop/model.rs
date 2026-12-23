@@ -1075,6 +1075,7 @@ impl DesktopModel {
                 }
                 self.accounts = accounts;
                 self.store_error = None;
+                effects.accounts_changed = true;
                 self.confirmation = Some(ConfirmationContext {
                     slot: snapshot.slot,
                     name: snapshot.name,
@@ -1141,6 +1142,7 @@ impl DesktopModel {
                     return effects;
                 }
                 self.accounts = accounts;
+                effects.accounts_changed = true;
                 self.run_counter = self.run_counter.wrapping_add(1);
                 let run_id = self.run_counter;
                 let account_name = context.name.clone();
