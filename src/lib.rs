@@ -14,3 +14,5 @@ pub mod receiver;
 pub mod desktop;
 #[cfg(any(windows, all(feature = "desktop", not(windows))))]
 pub mod store;
+#[cfg(all(feature = "desktop", windows))]
+pub mod windows_desktop;
