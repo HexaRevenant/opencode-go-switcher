@@ -6,13 +6,15 @@ invokes Python. The stdlib-only Python 3 `receiver.py` is the remote payload
 sent over SSH stdin and the conformance reference for the same protocol.
 
 Both update the stored OpenCode Go credential on one device for the existing
-Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune clients under a
-supplied home and emit the same fixed JSON report, exit codes, and per-client
-reasons. The Rust implementation runs local updates on POSIX (Linux
-controller) and on the current Windows user profile; remote targets keep using
-`receiver.py` on their own Python runtime (including the Windows `USERPROFILE`
-home). Rune updates go through the registered, authenticated default local Rune
-service under the same home state policy.
+Pi, Gentle Shell, Hermes, OpenCode, and Rune clients under a supplied home and
+emit the same fixed JSON report, exit codes, and per-client reasons. The
+shared report keeps six client fields for schema compatibility; Token Bar is a
+Linux-only GNOME Shell client and is not applicable on Windows. The Rust
+implementation runs local updates on POSIX (Linux controller) and on the
+current Windows user profile; remote targets keep using `receiver.py` on their
+own Python runtime (including the Windows `USERPROFILE` home). Rune updates go
+through the registered, authenticated default local Rune service under the
+same home state policy.
 
 ## Quick path (remote payload / reference CLI)
 
@@ -32,7 +34,7 @@ on stdout and nothing on stderr.
 
 | Exit | `result` | Meaning |
 |------|----------|---------|
-| `0` | `updated` | At least one existing client updated, no client failed. Missing profiles/registration are reported as skipped by the receiver; full device/fleet success still requires all six clients updated. |
+| `0` | `updated` | At least one existing client updated, no client failed. Missing profiles/registration are reported as skipped by the receiver; full Linux/POSIX device/fleet success still requires all six clients updated, while the Windows local desktop edition treats Token Bar as not applicable and completes when receiver result is `updated`. |
 | `1` | `failed` | No client was updated and at least one existing profile/service update failed validation or writing. |
 | `2` | `invalid_input` | Bad token input or any argv was supplied; nothing was attempted (all six clients `skipped`/`not_attempted`). |
 | `3` | `no_profiles` | No supported existing profiles were found; nothing was written. |
@@ -57,14 +59,15 @@ use opencode_go_switcher::receiver::{apply, valid_token, Report, ReportResult};
 
 let report: Report = apply(home, token);
 if report.is_consistent() && report.result == ReportResult::Updated {
-    // receiver updated at least one existing client (all six for full success)
+    // receiver updated at least one existing client (all six for full Linux/POSIX success;
+    // on the Windows local edition Token Bar is not applicable)
 }
 ```
 
 | API | Contract |
 |-----|----------|
-| `apply(home: &Path, token: &str) -> Report` | Validates `token` once, updates existing Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune clients under `home`, and returns the fixed typed report. Rejected input and per-client failures never raise and never echo tokens, paths, or raw error text. Rune is updated once in the valid path via its registered authenticated service; a synthetic home keeps Rune state isolated, while the process home honors an absolute `XDG_STATE_HOME` and refuses unsupported overrides. |
-| `apply_current_user(token: &str) -> Report` (Windows) | Local Windows entry point. Resolves the real current user profile directory from the current process token (never a foreign `HOME`/`USERPROFILE` override), validates local path safety before profile IO, then updates the same six clients under that profile. Uses the same report, partial status, token validation, and Rune process-home/XDG rules. |
+| `apply(home: &Path, token: &str) -> Report` | Validates `token` once, updates existing Pi, Gentle Shell, Hermes, Token Bar (Linux-only), OpenCode, and Rune clients under `home`, and returns the fixed typed report. Rejected input and per-client failures never raise and never echo tokens, paths, or raw error text. On Windows, Hermes resolves non-empty `HERMES_HOME`, then `%LOCALAPPDATA%\hermes` (`AppData\Local\hermes`), then `.hermes`; POSIX keeps `~/.hermes`. Rune is updated once in the valid path via its registered authenticated service; a synthetic home keeps Rune state isolated, while the process home honors an absolute `XDG_STATE_HOME` and refuses unsupported overrides. |
+| `apply_current_user(token: &str) -> Report` (Windows) | Local Windows entry point. Resolves the real current user profile directory from the current process token (never a foreign `HOME`/`USERPROFILE` override), validates local path safety before profile IO, then updates the same clients under that profile with Windows Hermes resolution (`HERMES_HOME`, then `AppData\Local\hermes`, then `.hermes`). Uses the same six-field schema, partial status, token validation, and Rune process-home/XDG rules. |
 | `current_user_profile_dir() -> Option<PathBuf>` (Windows) | Returns the current process token's real user profile directory for callers that need the same resolved profile path. |
 | `apply_rune(home: &Path, token: &str) -> ClientReport` | Native Rune adapter for the registered authenticated default local Rune service (no subprocesses, environment secrets, or loopback fallback). Returns `skipped`/`profile_missing` when no registration exists or a fixed failure reason; a process-home call honors `XDG_STATE_HOME` (validated as a local absolute path on Windows). |
 | `valid_token(token: &str) -> bool` | Exact ASCII token format: 1–512 bytes from `A-Z a-z 0-9 . _ ~ + / : @ = -`. |
@@ -93,19 +96,24 @@ crates are not built.
 |--------|------------------------|-----------------|---------------------------------------------------|
 | Pi | `~/.pi/agent` directory | `~/.pi/agent/auth.json` entry `opencode-go` = `{"type":"api_key","key":"<token>"}` | Pi resolves runtime `--api-key`, then stored `auth.json`, then `models.json` `apiKey`, then environment (`OPENCODE_API_KEY`). Stored credentials take precedence over env and `models.json`. |
 | Gentle Shell | `~/.gentle-shell/agent` directory, or a shared Pi profile | `~/.gentle-shell/agent/auth.json`, same `opencode-go` entry | Gentle Shell's isolated home is `~/.gentle-shell/agent`; `--link` reuses Pi's `~/.pi/agent`. If `~/.gentle-shell/config.json` persists `{"home":"link"}`, or the Gentle Shell profile path is a symlink alias of the safe Pi profile, the receiver updates Pi once and reports Gentle Shell as `shared_with_pi`. |
-| Hermes | `~/.hermes` directory | `~/.hermes/.env` line `OPENCODE_GO_API_KEY=<token>` | Hermes reads `OPENCODE_GO_API_KEY` for provider `opencode-go` from `~/.hermes/.env`, preferring the `.env` value over a stale shell export. |
-| Token Bar | `~/.config/token-bar` directory | `~/.config/token-bar/credentials.json` top-level `opencodeGoKey` string | Token Bar reads its OpenCode Go key from `opencodeGoKey` alongside unrelated preferences. Other top-level fields and nested values are preserved; an existing non-string `opencodeGoKey` is refused as `corrupt_json`. |
+| Hermes | POSIX: `~/.hermes` directory. Windows: non-empty `HERMES_HOME` if set (used only as given, no fallback), else `%LOCALAPPDATA%\hermes` (profile `AppData\Local\hermes`) when it is an existing directory, else `%USERPROFILE%\.hermes` when it is an existing directory, else skipped `profile_missing` | `<profile>/.env` line `OPENCODE_GO_API_KEY=<token>` (`~/.hermes/.env` on POSIX; `AppData\Local\hermes\.env` on Windows when both Windows defaults exist) | Hermes reads `OPENCODE_GO_API_KEY` for provider `opencode-go` from its profile `.env`, preferring the `.env` value over a stale shell export. On Windows a missing `HERMES_HOME` directory skips Hermes, while an unsafe/reparse/non-directory path fails with the existing reason and never falls back. |
+| Token Bar | Linux-only GNOME Shell client: `~/.config/token-bar` directory | `~/.config/token-bar/credentials.json` top-level `opencodeGoKey` string | Token Bar reads its OpenCode Go key from `opencodeGoKey` alongside unrelated preferences. Other top-level fields and nested values are preserved; an existing non-string `opencodeGoKey` is refused as `corrupt_json`. On Windows Token Bar is marked not applicable in the desktop window (it never blocks Complete) and the shared report keeps its `token_bar` field for schema compatibility. |
 | OpenCode | `~/.local/share/opencode` directory | `~/.local/share/opencode/auth.json` entry `opencode-go` = `{"type":"api","key":"<token>"}` | OpenCode 1.19.6 uses `type: "api"` for provider `opencode-go`, not Pi's `api_key`. Other providers, fields, and compatible credential metadata are preserved; an existing OAuth, Pi-style, or malformed `opencode-go` entry is refused as `corrupt_json` and left untouched. |
 | Rune | Registered authenticated default local Rune service (`service.json` under `~/.local/state/opencode` or absolute `$XDG_STATE_HOME/opencode` for the process default) | Rune's own storage under service control, selected via the `opencode-go` integration and credential ID `cred_ogs_` + SHA-256 of `opencode-go-switcher:rune:v1\0` + token | Rune requires its installed, registered, authenticated default local service; this client does not edit Rune SQLite storage, list secrets, or replace credentials. It creates or activates only the deterministically identified OpenCode Go credential, preserves unrelated Rune credentials, and reports `skipped`/`profile_missing` when no registration exists. Registered credentials remain retained by Rune; a successful status means the selected credential changed, not that a live subscription/provider request was validated. |
 
 For the Windows Rust local receiver, the same profile directories live under
 the real current user profile resolved from the process token; the Python
-remote payload on Windows still resolves its `USERPROFILE` home. UNC or
+remote payload on Windows still resolves its `USERPROFILE` home. Windows Hermes
+resolution in both receivers honors a set, non-empty `HERMES_HOME` only (never
+falling back), otherwise prefers the existing profile
+`AppData\Local\hermes` directory, otherwise falls back to an existing
+`.hermes` directory, otherwise skips Hermes as `profile_missing`. UNC or
 network-share paths, device namespace paths, non-fixed drives, relative paths,
 and reparse points (junctions/symlinks) are refused before profile IO,
-including the Rune registration path and an absolute `XDG_STATE_HOME` override.
-The exact Gentle Shell shared-Pi alias remains supported only when its reparse
-target resolves lexically to the already verified safe Pi profile path.
+including explicit Hermes override paths, the Rune registration path, and an
+absolute `XDG_STATE_HOME` override. The exact Gentle Shell shared-Pi alias
+remains supported only when its reparse target resolves lexically to the
+already verified safe Pi profile path.
 
 The receiver updates only these OpenCode Go credentials. It does not edit Pi,
 Gentle Shell, Hermes, Token Bar preference values other than `opencodeGoKey`,
@@ -158,11 +166,12 @@ best-effort `0600` and does not set or verify a Windows ACL.
   appends one. Complex multiline values or duplicated keys are refused rather
   than rewritten.
 - **Active sessions.** Updates are on disk. Already-running Pi/Gentle Shell
-  sessions, Hermes CLI sessions, Hermes gateways/daemons, Token Bar, OpenCode,
-  and Rune may keep a previously loaded credential or environment snapshot in
-  memory. Restart the affected client (and Hermes gateway), reopen Rune's
-  session, or open a new session/reload after switching. This receiver does not
-  signal processes or verify live requests.
+  sessions, Hermes CLI sessions, Hermes gateways/daemons, OpenCode, and Rune may
+  keep a previously loaded credential or environment snapshot in memory.
+  Token Bar is Linux-only and not applicable on Windows. Restart the affected
+  client (and Hermes gateway), reopen Rune's session, or open a new
+  session/reload after switching. This receiver does not signal processes or
+  verify live requests.
 
 ## Rune service requirements and overrides
 
@@ -225,6 +234,9 @@ report = receiver.apply_key(token: str, home=None) -> dict
   fixed `invalid_input` report with `exit_code: 2` instead of raising.
 - `home` is optional (`str`/`os.PathLike`); it defaults to `HOME` (POSIX) or
   `USERPROFILE` (Windows) and exists to isolate tests and dispatch targets.
+  On Windows Hermes uses a set, non-empty `HERMES_HOME` only, otherwise the
+  existing `AppData\Local\hermes` directory, otherwise an existing `.hermes`
+  directory, otherwise `skipped`/`profile_missing`.
 - The returned dict is the same fixed report printed by the CLI, including
   `schema` (`opencode-go-switcher.receiver.v3`), `ok`, `result`, `exit_code`,
   and `clients` (`pi`, `gentle_shell`, `hermes`, `token_bar`, `opencode`,
@@ -236,12 +248,15 @@ report = receiver.apply_key(token: str, home=None) -> dict
 
 A dispatcher should send the key on stdin only, never in argv or environment,
 parse the JSON line, and require all six clients to be `updated` for complete
-device/fleet success. Receiver exit `0` only means at least one existing
-client was updated without a failure (missing profiles/registration are
-skipped); exit `4` is partial, and any other nonzero is not complete. This
-module makes no network calls outside the validated loopback Rune service and
-has no UI or SSH logic. The Rust controller uses `receiver::apply` locally and
-sends this embedded payload to remote devices over SSH.
+Linux/POSIX device/fleet success. Receiver exit `0` only means at least one
+existing client was updated without a failure (missing profiles/registration
+are skipped); exit `4` is partial, and any other nonzero is not complete. The
+Windows local desktop edition instead counts Windows-applicable clients (Pi,
+Gentle Shell, Hermes, OpenCode, Rune), marks Token Bar not applicable, and
+reports Complete when the receiver result is `updated`. This module makes no
+network calls outside the validated loopback Rune service and has no UI or SSH
+logic. The Rust controller uses `receiver::apply` locally and sends this
+embedded payload to remote devices over SSH.
 
 ## Verification
 

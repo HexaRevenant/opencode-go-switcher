@@ -86,11 +86,19 @@ fn gentle_auth(home: &Path) -> PathBuf {
 }
 
 fn hermes_dir(home: &Path) -> PathBuf {
-    home.join(".hermes")
+    home.join("AppData").join("Local").join("hermes")
 }
 
 fn hermes_env(home: &Path) -> PathBuf {
     hermes_dir(home).join(".env")
+}
+
+fn legacy_hermes_dir(home: &Path) -> PathBuf {
+    home.join(".hermes")
+}
+
+fn legacy_hermes_env(home: &Path) -> PathBuf {
+    legacy_hermes_dir(home).join(".env")
 }
 
 fn token_bar_dir(home: &Path) -> PathBuf {
@@ -491,7 +499,7 @@ fn write_five_profiles(home: &Path, old: &str) {
             .unwrap(),
         ),
         (
-            ".hermes/.env",
+            "AppData/Local/hermes/.env",
             format!("OPENCODE_ZEN_API_KEY=keep-zen\nOPENCODE_GO_API_KEY={old}\n"),
         ),
         (
@@ -528,6 +536,9 @@ fn write_registration_raw(home: &Path, raw: &[u8]) -> PathBuf {
 }
 
 fn create_dir_reparse(target: &Path, link: &Path) {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
     symlink_dir(target, link).unwrap();
     let metadata = fs::symlink_metadata(link)
         .expect("the platform did not create the directory reparse entry");
@@ -538,6 +549,9 @@ fn create_dir_reparse(target: &Path, link: &Path) {
 }
 
 fn create_file_reparse(target: &Path, link: &Path) {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
     symlink_file(target, link).unwrap();
     let metadata =
         fs::symlink_metadata(link).expect("the platform did not create the file reparse entry");
@@ -635,6 +649,43 @@ fn windows_synthetic_home_updates_five_profiles_and_preserves_unrelated_values()
         assert_no_tmp_files(&dir);
     }
     assert_report_has_no_secret(&report, &[old, new, home.to_string_lossy().as_ref()]);
+}
+
+#[test]
+fn windows_hermes_prefers_localappdata_and_falls_back_to_dot_hermes() {
+    let (_tmp, home) = fresh_home();
+    let local_env = hermes_env(&home);
+    write_file(&local_env, b"OPENCODE_GO_API_KEY=old-local\n");
+    let legacy_env = legacy_hermes_env(&home);
+    write_file(&legacy_env, b"OPENCODE_GO_API_KEY=old-legacy\n");
+
+    let report = apply(&home, "sk-fabricated-windows-hermes-local");
+
+    assert_eq!(report.result, ReportResult::Updated);
+    assert_client(&report, "hermes", Status::Updated, Reason::Updated);
+    assert_eq!(
+        fs::read_to_string(&local_env).unwrap(),
+        "OPENCODE_GO_API_KEY=sk-fabricated-windows-hermes-local\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_env).unwrap(),
+        "OPENCODE_GO_API_KEY=old-legacy\n"
+    );
+
+    let (_tmp_fallback, home_fallback) = fresh_home();
+    let fallback_env = legacy_hermes_env(&home_fallback);
+    write_file(
+        &fallback_env,
+        b"OPENCODE_GO_API_KEY=old-fallback\n",
+    );
+    let report = apply(&home_fallback, "sk-fabricated-windows-hermes-fallback");
+    assert_eq!(report.result, ReportResult::Updated);
+    assert_client(&report, "hermes", Status::Updated, Reason::Updated);
+    assert_eq!(
+        fs::read_to_string(&fallback_env).unwrap(),
+        "OPENCODE_GO_API_KEY=sk-fabricated-windows-hermes-fallback\n"
+    );
+    assert!(!hermes_dir(&home_fallback).exists());
 }
 
 #[test]

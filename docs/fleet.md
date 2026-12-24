@@ -3,10 +3,12 @@
 `src/fleet.rs` is the closed six-device inventory and dispatch core for the
 GTK controller. It validates the whole request, label/address/platform data,
 selection, and per-host SSH usernames before any side effect, then updates the
-six clients (Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune) either
-in-process with the Rust receiver on a local Legion or through strict
-noninteractive OpenSSH to remote devices. The reference `fleet.py` and its
-tests remain the behavior reference; the controller never runs Python locally.
+clients (Pi, Gentle Shell, Hermes, OpenCode, and Rune, plus Linux-only Token
+Bar) either in-process with the Rust receiver on a local Legion or through
+strict noninteractive OpenSSH to remote devices. The shared receiver report
+keeps six client fields for schema compatibility. The reference `fleet.py` and
+its tests remain the behavior reference; the controller never runs Python
+locally.
 
 ## Quick path
 
@@ -86,8 +88,8 @@ an `invalid_input` report with `devices: []` instead of raising.
 
 | Top-level `result` | Exit | Meaning |
 |--------------------|------|---------|
-| `updated` | 0 | Every selected device has `updated` for Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune. |
-| `partial` | 4 | Some client/device updated, but at least one was skipped, failed, or unreachable (including five of six clients). |
+| `updated` | 0 | Fleet library contract (unchanged): every selected device has `updated` for the six shared fields Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune. The Windows local desktop edition instead counts Windows-applicable clients Pi, Gentle Shell, Hermes, OpenCode, and Rune, marks Token Bar Linux-only/not applicable, and completes when receiver result is `updated`. |
+| `partial` | 4 | Some client/device updated, but at least one was skipped, failed, or unreachable (including a missing required client; five of six on Linux/POSIX including Token Bar). |
 | `no_profiles` | 3 | Every selected device had no existing supported profiles (Rune missing registration alone is skipped, not a hard failure). |
 | `failed` | 1 | Nothing updated (transport, reply validation, or remote failure). |
 | `invalid_input` | 2 | Bad token, selection, or username; no side effects and `devices: []`. |
@@ -95,13 +97,17 @@ an `invalid_input` report with `devices: []` instead of raising.
 Per-device `result` is `updated`, `partial`, `failed`, or `no_profiles`;
 `reason` is a fixed code: `updated`, `client_skipped`, `client_failed`,
 `no_profiles`, `ssh_failed`, `timeout`, `invalid_response`, or `local_failed`.
-Transport/local failures report all six clients as
-`{status: "skipped", reason: "not_attempted"}`. A device is complete only when
-all six clients are `status: "updated"` (including Gentle Shell
-`shared_with_pi`); a receiver report with a skipped or failed client (for
-example a missing profile or missing Rune registration) is downgraded to
-`partial`/`no_profiles` at the fleet layer, never full success. One failed
-device does not stop the others and every per-device result is returned.
+Transport/local failures report all six schema fields as
+`{status: "skipped", reason: "not_attempted"}`. For the fleet library a device
+is complete only when all six schema clients are `status: "updated"`
+(including Gentle Shell `shared_with_pi`); a receiver report with a skipped or
+failed client (for example a missing profile or missing Rune registration) is
+downgraded to `partial`/`no_profiles` at the fleet layer, never full success.
+This fleet behavior is unchanged. The Windows local desktop edition uses
+Windows-applicable clients (Pi, Gentle Shell, Hermes, OpenCode, Rune), marks
+Token Bar not applicable, and does not let skipped/missing clients block
+Complete. One failed device does not stop the others and every per-device
+result is returned.
 
 ## Dispatch safety
 
@@ -163,10 +169,15 @@ device does not stop the others and every per-device result is returned.
   each target: `python3` on Hexatron, Mac mini, Legion, and MacBook Neo (`.97`);
   both Windows targets (`.42` and `.77`) use the fixed `py -3` launcher. The
   SSH username selects the Windows profile (`%USERPROFILE%`). Existing
-  profile directories for Pi, Gentle Shell, Hermes, Token Bar
-  (`%USERPROFILE%\.config\token-bar`), and OpenCode
-  (`%USERPROFILE%\.local\share\opencode`) are required for updates; missing
-  profiles are skipped and reported, so they cannot produce full success.
+  profile directories for Pi, Gentle Shell, Hermes, OpenCode
+  (`%USERPROFILE%\.local\share\opencode`), and Rune are required for updates;
+  missing profiles are skipped and reported, so they cannot produce full
+  success in the fleet library. On Windows Hermes resolves a set, non-empty
+  `HERMES_HOME` only (no fallback), otherwise existing
+  `%LOCALAPPDATA%\hermes` (profile `AppData\Local\hermes`), otherwise existing
+  `%USERPROFILE%\.hermes`, otherwise `skipped`/`profile_missing`. Token Bar is
+  Linux-only GNOME Shell and not applicable on Windows; the shared report keeps
+  its `token_bar` field for schema compatibility.
 - **Rune service.** Rune requires its registered, authenticated default local
   service (the `opencode-go` integration) under the target user's state
   directory. Missing registration is reported as `skipped`/`profile_missing`
@@ -193,8 +204,10 @@ Checklist:
 - [ ] `list_devices()` exposes exactly `.31`, `.42`, `.17`, `.149`, `.77`, `.97`
   with no `.60` destination or fallback.
 - [ ] Invalid token/selection/username returns `invalid_input` with no effects.
-- [ ] All six clients are `updated` on every selected device for a full
-  success; five of six or any partial/skipped/failed outcome is never reported
-  complete.
+- [ ] For the fleet library all six schema clients are `updated` on every
+  selected device for a full success; five of six or any partial/skipped/failed
+  outcome is never reported complete. On Windows the applicable local clients
+  are Pi, Gentle Shell, Hermes, OpenCode, and Rune; Token Bar is Linux-only and
+  not applicable.
 - [ ] Remote dispatch uses strict OpenSSH, stdin-only embedded receiver, bounded
   stdout, timeout/reap, no token leaks, and one attempt per selected device.

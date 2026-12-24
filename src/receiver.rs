@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use zeroize::Zeroizing;
 
 pub const SCHEMA: &str = "opencode-go-switcher.receiver.v3";
@@ -548,6 +548,40 @@ fn ensure_safe_profile_dir(path: &Path, home: &Path) -> Result<bool, Reason> {
         }
         if !info.file_type().is_dir() {
             return Err(Reason::NotADirectory);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn ensure_safe_absolute_profile_dir(path: &Path) -> Result<bool, Reason> {
+    windows::safe_absolute_dir_exists(path)
+}
+
+#[cfg(not(windows))]
+fn ensure_safe_absolute_profile_dir(path: &Path) -> Result<bool, Reason> {
+    if !path.is_absolute() {
+        return Err(Reason::SymlinkRefused);
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {
+                current.push(component);
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                let Some(info) = lstat_or_none(&current)? else {
+                    return Ok(false);
+                };
+                if is_link_like(&info) {
+                    return Err(Reason::SymlinkRefused);
+                }
+                if !info.file_type().is_dir() {
+                    return Err(Reason::NotADirectory);
+                }
+            }
+            _ => return Err(Reason::SymlinkRefused),
         }
     }
     Ok(true)
@@ -1161,15 +1195,67 @@ fn update_hermes_env(raw: Option<&[u8]>, token: &str) -> Result<Zeroizing<String
     Ok(Zeroizing::new(result))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum HermesPlatform {
+    Posix,
+    Windows,
+}
+
 fn process_hermes(home: &Path, token: &str) -> ClientReport {
-    let hermes_dir = home.join(".hermes");
-    let exists = match ensure_safe_profile_dir(&hermes_dir, home) {
-        Ok(exists) => exists,
-        Err(reason) => return failed(reason),
-    };
-    if !exists {
-        return skipped(Reason::ProfileMissing);
+    #[cfg(windows)]
+    {
+        let hermes_home = std::env::var_os("HERMES_HOME");
+        process_hermes_for(
+            home,
+            token,
+            HermesPlatform::Windows,
+            hermes_home.as_deref(),
+        )
     }
+    #[cfg(not(windows))]
+    {
+        process_hermes_for(home, token, HermesPlatform::Posix, None)
+    }
+}
+
+fn process_hermes_for(
+    home: &Path,
+    token: &str,
+    platform: HermesPlatform,
+    hermes_home: Option<&std::ffi::OsStr>,
+) -> ClientReport {
+    let explicit_override = platform == HermesPlatform::Windows
+        && hermes_home.is_some_and(|value| !value.is_empty());
+    let candidates: Vec<PathBuf> = if explicit_override {
+        vec![PathBuf::from(hermes_home.unwrap())]
+    } else if platform == HermesPlatform::Windows {
+        vec![
+            home.join("AppData").join("Local").join("hermes"),
+            home.join(".hermes"),
+        ]
+    } else {
+        vec![home.join(".hermes")]
+    };
+    let mut hermes_dir = None;
+    for candidate in candidates {
+        let exists = if explicit_override {
+            ensure_safe_absolute_profile_dir(&candidate)
+        } else {
+            ensure_safe_profile_dir(&candidate, home)
+        };
+        match exists {
+            Ok(true) => {
+                hermes_dir = Some(candidate);
+                break;
+            }
+            Ok(false) => {}
+            Err(reason) => return failed(reason),
+        }
+    }
+    let Some(hermes_dir) = hermes_dir else {
+        return skipped(Reason::ProfileMissing);
+    };
     let env_path = hermes_dir.join(".env");
     let result = (|| -> Result<(), Reason> {
         let raw = read_optional_regular(&env_path)?;
@@ -1209,5 +1295,278 @@ fn process_opencode(home: &Path, token: &str) -> ClientReport {
     match update_opencode_auth_json(&opencode_dir.join("auth.json"), token) {
         Ok(()) => updated(),
         Err(reason) => failed(reason),
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod hermes_windows_resolution_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
+
+    fn fresh_home() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        (tmp, home)
+    }
+
+    fn appdata_hermes(home: &Path) -> PathBuf {
+        home.join("AppData").join("Local").join("hermes")
+    }
+
+    fn legacy_hermes(home: &Path) -> PathBuf {
+        home.join(".hermes")
+    }
+
+    fn write_env(dir: &Path, raw: &[u8]) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(".env");
+        fs::write(&path, raw).unwrap();
+        path
+    }
+
+    fn assert_report(report: ClientReport, status: Status, reason: Reason) {
+        assert_eq!(report.status, status);
+        assert_eq!(report.reason, reason);
+    }
+
+    fn windows_process(
+        home: &Path,
+        token: &str,
+        hermes_home: Option<&OsStr>,
+    ) -> ClientReport {
+        process_hermes_for(home, token, HermesPlatform::Windows, hermes_home)
+    }
+
+    #[test]
+    fn windows_prefers_localappdata_and_preserves_env_format_when_both_exist() {
+        let (tmp, home) = fresh_home();
+        let local_dir = appdata_hermes(&home);
+        let raw = b"\xef\xbb\xbf# keep\r\nOPENCODE_ZEN_API_KEY=keep-zen\r\nOPENCODE_GO_API_KEY=old-local\r\n";
+        let local_env = write_env(&local_dir, raw);
+        let legacy_env = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old-legacy\n");
+        let token = "sk-fabricated-windows-local";
+
+        let report = windows_process(&home, token, None);
+
+        assert_report(report, Status::Updated, Reason::Updated);
+        assert_eq!(
+            fs::read(&local_env).unwrap(),
+            b"\xef\xbb\xbf# keep\r\nOPENCODE_ZEN_API_KEY=keep-zen\r\nOPENCODE_GO_API_KEY=sk-fabricated-windows-local\r\n"
+        );
+        assert_eq!(
+            fs::read(&legacy_env).unwrap(),
+            b"OPENCODE_GO_API_KEY=old-legacy\n"
+        );
+        assert_eq!(
+            fs::metadata(&local_env).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = tmp;
+    }
+
+    #[test]
+    fn windows_empty_hermes_home_falls_back_to_localappdata_preference() {
+        let (_tmp, home) = fresh_home();
+        let local_env = write_env(
+            &appdata_hermes(&home),
+            b"OPENCODE_GO_API_KEY=old-local\n",
+        );
+        let legacy_env = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old-legacy\n");
+        let token = "sk-fabricated-windows-empty-home";
+
+        let report = windows_process(&home, token, Some(OsStr::new("")));
+
+        assert_report(report, Status::Updated, Reason::Updated);
+        assert_eq!(
+            fs::read_to_string(&local_env).unwrap(),
+            format!("OPENCODE_GO_API_KEY={token}\n")
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-legacy\n"
+        );
+    }
+
+    #[test]
+    fn windows_falls_back_to_dot_hermes_when_localappdata_is_missing() {
+        let (_tmp, home) = fresh_home();
+        let env_path = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old\n");
+
+        let report = windows_process(&home, "sk-fabricated-windows-fallback", None);
+
+        assert_report(report, Status::Updated, Reason::Updated);
+        assert_eq!(
+            fs::read_to_string(&env_path).unwrap(),
+            "OPENCODE_GO_API_KEY=sk-fabricated-windows-fallback\n"
+        );
+    }
+
+    #[test]
+    fn windows_missing_hermes_returns_profile_missing_without_creating_it() {
+        let (_tmp, home) = fresh_home();
+
+        let report = windows_process(&home, "sk-fabricated-windows-missing", None);
+
+        assert_report(report, Status::Skipped, Reason::ProfileMissing);
+        assert!(!appdata_hermes(&home).exists());
+        assert!(!legacy_hermes(&home).exists());
+    }
+
+    #[test]
+    fn windows_hermes_home_uses_only_override_path() {
+        let (tmp, home) = fresh_home();
+        let local_env = write_env(
+            &appdata_hermes(&home),
+            b"OPENCODE_GO_API_KEY=old-local\n",
+        );
+        let legacy_env = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old-legacy\n");
+        let custom_dir = tmp.path().join("custom-hermes");
+        let custom_env = write_env(&custom_dir, b"OPENCODE_GO_API_KEY=old-custom\n");
+
+        let report = windows_process(
+            &home,
+            "sk-fabricated-windows-override",
+            Some(custom_dir.as_os_str()),
+        );
+
+        assert_report(report, Status::Updated, Reason::Updated);
+        assert_eq!(
+            fs::read_to_string(&custom_env).unwrap(),
+            "OPENCODE_GO_API_KEY=sk-fabricated-windows-override\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&local_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-local\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-legacy\n"
+        );
+    }
+
+    #[test]
+    fn windows_hermes_home_missing_skips_without_falling_back() {
+        let (tmp, home) = fresh_home();
+        let local_env = write_env(
+            &appdata_hermes(&home),
+            b"OPENCODE_GO_API_KEY=old-local\n",
+        );
+        let legacy_env = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old-legacy\n");
+        let missing = tmp.path().join("missing-hermes");
+
+        let report = windows_process(
+            &home,
+            "sk-fabricated-windows-missing-override",
+            Some(missing.as_os_str()),
+        );
+
+        assert_report(report, Status::Skipped, Reason::ProfileMissing);
+        assert_eq!(
+            fs::read_to_string(&local_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-local\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-legacy\n"
+        );
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn windows_hermes_home_rejects_unsafe_and_non_directory_without_fallback() {
+        let (tmp, home) = fresh_home();
+        let local_env = write_env(
+            &appdata_hermes(&home),
+            b"OPENCODE_GO_API_KEY=old-local\n",
+        );
+        let legacy_env = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old-legacy\n");
+        let token = "sk-fabricated-windows-unsafe";
+
+        let file_path = tmp.path().join("hermes-file");
+        fs::write(&file_path, b"not a directory").unwrap();
+        let report = windows_process(&home, token, Some(file_path.as_os_str()));
+        assert_report(report, Status::Failed, Reason::NotADirectory);
+        assert_eq!(fs::read(&file_path).unwrap(), b"not a directory");
+
+        let report = windows_process(&home, token, Some(OsStr::new("relative/hermes")));
+        assert_report(report, Status::Failed, Reason::SymlinkRefused);
+
+        let target_dir = tmp.path().join("hermes-target");
+        let target_env = write_env(&target_dir, b"OPENCODE_GO_API_KEY=old-target\n");
+        let link_path = tmp.path().join("hermes-link");
+        symlink(&target_dir, &link_path).unwrap();
+        let report = windows_process(&home, token, Some(link_path.as_os_str()));
+        assert_report(report, Status::Failed, Reason::SymlinkRefused);
+        assert_eq!(
+            fs::read_to_string(&target_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-target\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&local_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-local\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-legacy\n"
+        );
+    }
+
+    #[test]
+    fn windows_reparse_localappdata_fails_without_falling_back_to_dot_hermes() {
+        let (tmp, home) = fresh_home();
+        let legacy_env = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old-legacy\n");
+        let target = tmp.path().join("outside-hermes");
+        let target_env = write_env(&target, b"OPENCODE_GO_API_KEY=outside\n");
+        let local_dir = appdata_hermes(&home);
+        fs::create_dir_all(local_dir.parent().unwrap()).unwrap();
+        symlink(&target, &local_dir).unwrap();
+
+        let report = windows_process(&home, "sk-fabricated-windows-reparse", None);
+
+        assert_report(report, Status::Failed, Reason::SymlinkRefused);
+        assert_eq!(
+            fs::read_to_string(&legacy_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-legacy\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&target_env).unwrap(),
+            "OPENCODE_GO_API_KEY=outside\n"
+        );
+    }
+
+    #[test]
+    fn posix_hermes_resolution_stays_dot_hermes_and_ignores_windows_inputs() {
+        let (tmp, home) = fresh_home();
+        let legacy_env = write_env(&legacy_hermes(&home), b"OPENCODE_GO_API_KEY=old-legacy\n");
+        let local_env = write_env(
+            &appdata_hermes(&home),
+            b"OPENCODE_GO_API_KEY=old-local\n",
+        );
+        let custom_dir = tmp.path().join("custom-hermes");
+        let custom_env = write_env(&custom_dir, b"OPENCODE_GO_API_KEY=old-custom\n");
+
+        let report = process_hermes_for(
+            &home,
+            "sk-fabricated-posix-hermes",
+            HermesPlatform::Posix,
+            Some(custom_dir.as_os_str()),
+        );
+
+        assert_report(report, Status::Updated, Reason::Updated);
+        assert_eq!(
+            fs::read_to_string(&legacy_env).unwrap(),
+            "OPENCODE_GO_API_KEY=sk-fabricated-posix-hermes\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&local_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-local\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&custom_env).unwrap(),
+            "OPENCODE_GO_API_KEY=old-custom\n"
+        );
     }
 }
