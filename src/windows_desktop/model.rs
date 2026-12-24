@@ -1041,6 +1041,9 @@ impl DesktopModel {
             update_controls: true,
             ..Effects::default()
         };
+        if self.confirmation.is_some() || self.pending_job.is_some() || self.running.is_some() {
+            return effects;
+        }
         if !self.store_ready() {
             return effects;
         }

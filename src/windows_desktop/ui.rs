@@ -273,7 +273,7 @@ pub fn compute_layout(width: i32, height: i32) -> Layout {
         112,
         28,
     );
-    let update_note = rect(left_inner_x, actions_group.top + 64, left_inner_w, 44);
+    let update_note = rect(left_inner_x, actions_group.top + 64, left_inner_w, 48);
     let update_button = rect(left_inner_x, actions_group.top + 112, 150, 28);
 
     let results_group = rect(right_x, main_y, right_w, main_h);
@@ -1406,34 +1406,56 @@ unsafe fn dispatch_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         return 0;
                     }
                 };
-                if guard.destroyed {
+                if guard.destroyed || guard.confirmation_open || guard.model.is_running() {
                     return 0;
                 }
-                let text = prepare_apply(hwnd, &mut *guard);
-                guard.confirmation_open = text.is_some();
+                if !guard.model.apply_enabled() {
+                    let effects = guard.model.click_apply();
+                    apply_effects(hwnd, &mut *guard, effects);
+                    return 0;
+                }
+                let Some(text) = prepare_apply(hwnd, &mut *guard) else {
+                    return 0;
+                };
+                guard.confirmation_open = true;
                 text
             };
-            if let Some(text) = confirmation {
-                let accepted = show_confirmation(hwnd, &text);
-                if IsWindow(hwnd) == 0 {
-                    return 0;
-                }
-                let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState>;
-                if current.is_null() || current != pointer {
-                    return 0;
-                }
-                let mut guard = match (&*current).try_borrow_mut() {
-                    Ok(guard) => guard,
-                    Err(_) => return 0,
-                };
-                if guard.destroyed {
-                    return 0;
-                }
-                guard.confirmation_open = false;
-                finish_apply(hwnd, &mut *guard, accepted);
+            let accepted = show_confirmation(hwnd, &confirmation);
+            if IsWindow(hwnd) == 0 {
+                return 0;
             }
+            let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState>;
+            if current.is_null() || current != pointer {
+                return 0;
+            }
+            let mut guard = match (&*current).try_borrow_mut() {
+                Ok(guard) => guard,
+                Err(_) => return 0,
+            };
+            if guard.destroyed {
+                return 0;
+            }
+            guard.confirmation_open = false;
+            finish_apply(hwnd, &mut *guard, accepted);
             return 0;
         }
+    }
+    if !matches!(
+        msg,
+        WM_SIZE
+            | WM_SETFOCUS
+            | WM_GETMINMAXINFO
+            | WM_COMMAND
+            | WM_TIMER
+            | WM_VSCROLL
+            | WM_MOUSEWHEEL
+            | WM_DESTROY
+    ) {
+        // DefWindowProcW may synchronously raise WM_SYSCOMMAND SC_CLOSE (for
+        // example from a non-client caption-button click). Calling it while
+        // WindowState is borrowed makes the close branch's try_borrow_mut
+        // fail and silently ignores the close.
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let mut guard = match cell.try_borrow_mut() {
         Ok(guard) => guard,
@@ -1515,7 +1537,7 @@ unsafe fn dispatch_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => 0,
     }
 }
 

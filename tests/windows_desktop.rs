@@ -934,6 +934,81 @@ fn confirmation_revalidates_store_and_ignores_stale_or_duplicate_runs() {
 }
 
 #[test]
+fn click_apply_while_confirmation_exists_does_not_replace_it() {
+    let store = FakeStore::with_accounts(&[("slot-a", "Alpha", TOKEN_A)]);
+    let dispatch = FakeDispatch::new();
+    let mut model = model_with(&store, &dispatch);
+    let _ = model.select_account("slot-a");
+
+    let first = model.click_apply();
+    assert!(first.open_confirmation);
+    let confirmation = model.confirmation_text().expect("existing confirmation");
+    let load_calls = store.load_calls();
+
+    let second = model.click_apply();
+    assert!(!second.open_confirmation);
+    assert_eq!(model.confirmation_text().as_deref(), Some(confirmation.as_str()));
+    assert_eq!(store.load_calls(), load_calls);
+    assert!(dispatch.calls().is_empty());
+    assert!(model.take_dispatch_job().is_none());
+
+    let _ = model.confirm_pending(false);
+    assert!(model.confirmation_text().is_none());
+    assert!(dispatch.calls().is_empty());
+}
+
+#[test]
+fn click_apply_while_dispatch_pending_does_not_open_confirmation() {
+    let store = FakeStore::with_accounts(&[("slot-a", "Alpha", TOKEN_A)]);
+    let dispatch = FakeDispatch::new();
+    dispatch.set_report(full_updated_report());
+    let mut model = model_with(&store, &dispatch);
+    let _ = model.select_account("slot-a");
+
+    let _ = confirmation_text(&mut model);
+    let effects = model.confirm_pending(true);
+    assert!(effects.update_controls);
+    assert!(model.is_running());
+    assert!(model.confirmation_text().is_none());
+
+    let effects = model.click_apply();
+    assert!(!effects.open_confirmation);
+    assert!(model.confirmation_text().is_none());
+    let job = model.take_dispatch_job().expect("original pending job");
+    assert_eq!(job.account_name(), "Alpha");
+    assert!(model.take_dispatch_job().is_none());
+    assert!(dispatch.calls().is_empty());
+}
+
+#[test]
+fn click_apply_while_dispatch_running_does_not_open_confirmation() {
+    let store = FakeStore::with_accounts(&[("slot-a", "Alpha", TOKEN_A)]);
+    let dispatch = FakeDispatch::new();
+    dispatch.set_report(full_updated_report());
+    let mut model = model_with(&store, &dispatch);
+    let _ = model.select_account("slot-a");
+
+    let _ = confirmation_text(&mut model);
+    let _ = model.confirm_pending(true);
+    let job = model.take_dispatch_job().expect("dispatch job");
+    assert!(model.is_running());
+    assert!(model.take_dispatch_job().is_none());
+
+    let effects = model.click_apply();
+    assert!(!effects.open_confirmation);
+    assert!(model.confirmation_text().is_none());
+    assert!(model.take_dispatch_job().is_none());
+    assert!(dispatch.calls().is_empty());
+
+    let outcome = job.run();
+    assert_eq!(dispatch.calls(), vec![TOKEN_A.to_string()]);
+    let effects = model.finish_dispatch(outcome);
+    assert!(effects.update_controls);
+    assert!(!model.is_running());
+    assert!(model.results().is_some_and(|view| view.full_success));
+}
+
+#[test]
 fn partial_failed_no_profiles_and_transport_never_report_full_success() {
     let store = FakeStore::with_accounts(&[("slot-a", "Alpha", TOKEN_A)]);
     let dispatch = FakeDispatch::new();

@@ -24,14 +24,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     DrawTextW, GetDC, GetDeviceCaps, MapWindowPoints, ReleaseDC, SelectObject, DT_CALCRECT,
     DT_NOPREFIX, DT_WORDBREAK, LOGPIXELSX,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowW, GetClassNameW, GetClientRect, GetDlgItem, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindow, IsWindowVisible, PostMessageW,
-    SendMessageW, SetWindowPos, SystemParametersInfoW, BM_CLICK, BN_CLICKED, GWL_STYLE, IDNO,
-    IDYES, LBN_SELCHANGE, LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT, LB_SETCURSEL, SB_BOTTOM,
-    SB_LINEDOWN, SB_PAGEDOWN, SB_THUMBTRACK, SB_TOP, SC_CLOSE, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_GETFONT, WM_SETTEXT,
-    WM_SYSCOMMAND, WM_VSCROLL, WS_DISABLED,
+    EnumChildWindows, FindWindowW, GetClassNameW, GetClientRect, GetDlgItem, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindow,
+    IsWindowVisible, PostMessageW, SendMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
+    SystemParametersInfoW, BM_CLICK, BN_CLICKED, GWL_STYLE, HTCLOSE, IDNO, IDYES, LBN_SELCHANGE,
+    LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT, LB_SETCURSEL, SB_BOTTOM, SB_LINEDOWN, SB_PAGEDOWN,
+    SB_THUMBTRACK, SB_TOP, SC_CLOSE, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_GETFONT,
+    WM_NCHITTEST, WM_SETTEXT, WM_SYSCOMMAND, WM_VSCROLL, WS_DISABLED,
 };
 use zeroize::Zeroizing;
 
@@ -558,7 +562,11 @@ fn resize_to_client_inner(
             0,
             target_w + frame_w,
             target_h + frame_h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            SWP_NOMOVE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_NOOWNERZORDER
+                | SWP_NOSENDCHANGING,
         );
     }
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -638,6 +646,40 @@ fn post_apply(hwnd: HWND) {
             command_wparam(ID_APPLY_BUTTON, BN_CLICKED),
             0,
         );
+    }
+}
+
+fn hit_test_lparam(x: i32, y: i32) -> LPARAM {
+    (((y as u16 as usize) << 16) | (x as u16 as usize)) as LPARAM
+}
+
+fn send_nonclient_close_click(hwnd: HWND) {
+    unsafe {
+        let mut outer = RECT::default();
+        assert_ne!(GetWindowRect(hwnd, &mut outer), 0);
+        let max_offset_x = 200.min((outer.right - outer.left).max(1));
+        let max_offset_y = 120.min((outer.bottom - outer.top).max(1));
+        let mut close_point = None;
+        'scan: for y in (outer.top..outer.top + max_offset_y).step_by(4) {
+            for x in (outer.right - max_offset_x..outer.right).step_by(4) {
+                let lparam = hit_test_lparam(x, y);
+                if SendMessageW(hwnd, WM_NCHITTEST, 0, lparam) == HTCLOSE as isize {
+                    close_point = Some((x, y));
+                    break 'scan;
+                }
+            }
+        }
+        let (x, y) = close_point.expect("title bar point that hit-tests as HTCLOSE");
+        SetForegroundWindow(hwnd);
+        wait_until(
+            || GetForegroundWindow() == hwnd,
+            "window foreground for close click",
+            Duration::from_secs(2),
+        );
+        assert_ne!(SetCursorPos(x, y), 0, "cursor on close button");
+        thread::sleep(Duration::from_millis(50));
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
     }
 }
 
@@ -1074,6 +1116,45 @@ fn native_syscommand_sc_close_closes_idle_window_normally() {
 }
 
 #[test]
+fn native_nonclient_htclose_button_up_closes_idle_and_after_apply_window() {
+    let _lock = WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let idle = Session::launch(Box::new(EmptyStore), Arc::new(NeverDispatch));
+    send_nonclient_close_click(idle.hwnd);
+    assert_eq!(idle.wait_for_exit(), Ok(()));
+
+    let store = ClipStore {
+        accounts: vec![("slot-a", "Alpha", TOKEN_ALPHA)],
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = Arc::new(ReportDispatch {
+        report: partial_report(),
+        calls: Arc::clone(&calls),
+    });
+    let session = Session::launch(Box::new(store), dispatch);
+    let hwnd = session.hwnd;
+    select_account(hwnd, 0);
+    let apply_button = unsafe { GetDlgItem(hwnd, ID_APPLY_BUTTON) };
+    wait_until(
+        || control_enabled(apply_button),
+        "apply enabled",
+        Duration::from_secs(3),
+    );
+    post_apply(hwnd);
+    let dialog = wait_confirm_dialog();
+    respond_to_confirmation(dialog, true);
+    wait_until(
+        || text_of(hwnd, ID_RESULT_SUMMARY).contains("Partial"),
+        "partial result before close",
+        Duration::from_secs(5),
+    );
+    assert_eq!(calls.lock().unwrap().as_slice(), &[TOKEN_ALPHA.to_string()]);
+    send_nonclient_close_click(hwnd);
+    assert_eq!(session.wait_for_exit(), Ok(()));
+}
+
+#[test]
 fn native_close_during_confirmation_is_blocked_and_safe() {
     let _lock = WINDOW_TEST_LOCK
         .lock()
@@ -1097,6 +1178,14 @@ fn native_close_during_confirmation_is_blocked_and_safe() {
     );
     post_apply(hwnd);
     let dialog = wait_confirm_dialog();
+    post_apply(hwnd);
+    thread::sleep(Duration::from_millis(120));
+    assert_ne!(
+        unsafe { IsWindowVisible(dialog) },
+        0,
+        "queued Apply must not disturb the open confirmation"
+    );
+    assert!(calls.lock().unwrap().is_empty());
     unsafe {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
         PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0);
