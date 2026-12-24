@@ -135,6 +135,15 @@ class ReceiverTest(unittest.TestCase):
             check=False,
         )
 
+    def apply_windows_hermes(self, module, home, token, hermes_home=None):
+        env = {}
+        if hermes_home is not None:
+            env["HERMES_HOME"] = hermes_home
+        with mock.patch.object(module, "_is_windows", return_value=True), mock.patch.dict(
+            os.environ, env, clear=True
+        ):
+            return module.apply_key(token, home=home)
+
     def parse_report(self, proc, expected_exit=None):
         self.assertEqual(proc.stderr, b"", "stderr must stay empty")
         self.assertEqual(proc.stdout.count(b"\n"), 1, "stdout must be one JSON line")
@@ -819,6 +828,209 @@ class ReceiverTest(unittest.TestCase):
                     {"status": "failed", "reason": expected_reason},
                 )
                 self.assertEqual(_tree_state(env_path.parent), before)
+
+    def test_windows_hermes_prefers_localappdata_hermes_when_both_exist(self):
+        module = self.load_receiver()
+        local_dir = self.home / "AppData" / "Local" / "hermes"
+        local_env = local_dir / ".env"
+        local_dir.mkdir(parents=True)
+        local_env.write_text(
+            "OPENCODE_ZEN_API_KEY=keep\nOPENCODE_GO_API_KEY=old-local\n",
+            encoding="utf-8",
+        )
+        legacy_env = self.hermes_env()
+        legacy_env.parent.mkdir(parents=True)
+        legacy_env.write_text("OPENCODE_GO_API_KEY=old-legacy\n", encoding="utf-8")
+        token = "sk-fabricated-windows-hermes-local"
+
+        report = self.apply_windows_hermes(module, self.home, token)
+
+        self.assertEqual(
+            report["clients"]["hermes"], {"status": "updated", "reason": "updated"}
+        )
+        self.assertEqual(
+            local_env.read_text(encoding="utf-8"),
+            f"OPENCODE_ZEN_API_KEY=keep\nOPENCODE_GO_API_KEY={token}\n",
+        )
+        self.assertEqual(
+            legacy_env.read_text(encoding="utf-8"),
+            "OPENCODE_GO_API_KEY=old-legacy\n",
+        )
+
+    def test_windows_localappdata_hermes_env_symlink_is_refused(self):
+        module = self.load_receiver()
+        local_dir = self.home / "AppData" / "Local" / "hermes"
+        local_dir.mkdir(parents=True)
+        outside = self.scratch / "outside-hermes-env"
+        outside.write_bytes(b"OPENCODE_GO_API_KEY=outside-old\n")
+        before = outside.read_bytes()
+        try:
+            os.symlink(outside, local_dir / ".env")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+
+        report = self.apply_windows_hermes(
+            module, self.home, "sk-fabricated-windows-hermes-symlink"
+        )
+
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "failed", "reason": "symlink_refused"},
+        )
+        self.assertEqual(outside.read_bytes(), before)
+
+    def test_windows_hermes_falls_back_to_dot_hermes_and_skips_when_absent(self):
+        module = self.load_receiver()
+        legacy_env = self.make_hermes("OPENCODE_GO_API_KEY=old\n")
+        token = "sk-fabricated-windows-hermes-fallback"
+
+        report = self.apply_windows_hermes(module, self.home, token)
+
+        self.assertEqual(
+            report["clients"]["hermes"], {"status": "updated", "reason": "updated"}
+        )
+        self.assertEqual(
+            legacy_env.read_text(encoding="utf-8"),
+            f"OPENCODE_GO_API_KEY={token}\n",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ogs-empty-home-") as tmp:
+            empty_home = Path(tmp)
+            report = self.apply_windows_hermes(module, empty_home, token)
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+
+    def test_windows_hermes_home_uses_only_override_and_never_falls_back(self):
+        module = self.load_receiver()
+        local_dir = self.home / "AppData" / "Local" / "hermes"
+        local_env = local_dir / ".env"
+        local_dir.mkdir(parents=True)
+        local_env.write_text("OPENCODE_GO_API_KEY=old-local\n", encoding="utf-8")
+        legacy_env = self.hermes_env()
+        legacy_env.parent.mkdir(parents=True)
+        legacy_env.write_text("OPENCODE_GO_API_KEY=old-legacy\n", encoding="utf-8")
+        token = "sk-fabricated-windows-hermes-override"
+
+        missing = self.scratch / "missing-hermes"
+        report = self.apply_windows_hermes(
+            module, self.home, token, hermes_home=str(missing)
+        )
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "skipped", "reason": "profile_missing"},
+        )
+        self.assertEqual(local_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-local\n")
+        self.assertEqual(legacy_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-legacy\n")
+
+        custom_dir = self.scratch / "custom-hermes"
+        custom_dir.mkdir()
+        custom_env = custom_dir / ".env"
+        custom_env.write_text("OPENCODE_GO_API_KEY=old-custom\n", encoding="utf-8")
+        report = self.apply_windows_hermes(
+            module, self.home, token, hermes_home=str(custom_dir)
+        )
+        self.assertEqual(
+            report["clients"]["hermes"], {"status": "updated", "reason": "updated"}
+        )
+        self.assertEqual(
+            custom_env.read_text(encoding="utf-8"),
+            f"OPENCODE_GO_API_KEY={token}\n",
+        )
+        self.assertEqual(local_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-local\n")
+        self.assertEqual(legacy_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-legacy\n")
+
+        report = self.apply_windows_hermes(module, self.home, token, hermes_home="")
+        self.assertEqual(
+            report["clients"]["hermes"], {"status": "updated", "reason": "updated"}
+        )
+        self.assertEqual(
+            local_env.read_text(encoding="utf-8"),
+            f"OPENCODE_GO_API_KEY={token}\n",
+        )
+        self.assertEqual(legacy_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-legacy\n")
+
+    def test_windows_hermes_home_unsafe_and_non_directory_fail_without_fallback(self):
+        module = self.load_receiver()
+        local_dir = self.home / "AppData" / "Local" / "hermes"
+        local_env = local_dir / ".env"
+        local_dir.mkdir(parents=True)
+        local_env.write_text("OPENCODE_GO_API_KEY=old-local\n", encoding="utf-8")
+        legacy_env = self.hermes_env()
+        legacy_env.parent.mkdir(parents=True)
+        legacy_env.write_text("OPENCODE_GO_API_KEY=old-legacy\n", encoding="utf-8")
+        token = "sk-fabricated-windows-hermes-unsafe"
+
+        file_path = self.scratch / "hermes-file"
+        file_path.write_bytes(b"not a directory")
+        report = self.apply_windows_hermes(
+            module, self.home, token, hermes_home=str(file_path)
+        )
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "failed", "reason": "not_a_directory"},
+        )
+        self.assertEqual(file_path.read_bytes(), b"not a directory")
+
+        report = self.apply_windows_hermes(
+            module, self.home, token, hermes_home="relative/hermes"
+        )
+        self.assertEqual(
+            report["clients"]["hermes"],
+            {"status": "failed", "reason": "symlink_refused"},
+        )
+
+        target_dir = self.scratch / "hermes-target"
+        target_dir.mkdir()
+        target_env = target_dir / ".env"
+        target_env.write_text("OPENCODE_GO_API_KEY=old-target\n", encoding="utf-8")
+        link_path = self.scratch / "hermes-link"
+        try:
+            os.symlink(target_dir, link_path)
+        except (OSError, NotImplementedError):
+            link_path = None
+        if link_path is not None:
+            report = self.apply_windows_hermes(
+                module, self.home, token, hermes_home=str(link_path)
+            )
+            self.assertEqual(
+                report["clients"]["hermes"],
+                {"status": "failed", "reason": "symlink_refused"},
+            )
+            self.assertEqual(
+                target_env.read_text(encoding="utf-8"),
+                "OPENCODE_GO_API_KEY=old-target\n",
+            )
+
+        self.assertEqual(local_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-local\n")
+        self.assertEqual(legacy_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-legacy\n")
+
+    def test_posix_hermes_resolution_ignores_windows_paths_and_hermes_home(self):
+        module = self.load_receiver()
+        legacy_env = self.make_hermes("OPENCODE_GO_API_KEY=old-legacy\n")
+        local_dir = self.home / "AppData" / "Local" / "hermes"
+        local_dir.mkdir(parents=True)
+        local_env = local_dir / ".env"
+        local_env.write_text("OPENCODE_GO_API_KEY=old-local\n", encoding="utf-8")
+        custom_dir = self.scratch / "custom-hermes"
+        custom_dir.mkdir()
+        custom_env = custom_dir / ".env"
+        custom_env.write_text("OPENCODE_GO_API_KEY=old-custom\n", encoding="utf-8")
+        token = "sk-fabricated-posix-hermes"
+
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(custom_dir)}, clear=True):
+            report = module.apply_key(token, home=self.home)
+
+        self.assertEqual(
+            report["clients"]["hermes"], {"status": "updated", "reason": "updated"}
+        )
+        self.assertEqual(
+            legacy_env.read_text(encoding="utf-8"),
+            f"OPENCODE_GO_API_KEY={token}\n",
+        )
+        self.assertEqual(local_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-local\n")
+        self.assertEqual(custom_env.read_text(encoding="utf-8"), "OPENCODE_GO_API_KEY=old-custom\n")
 
     # -- symlink safety -------------------------------------------------
 

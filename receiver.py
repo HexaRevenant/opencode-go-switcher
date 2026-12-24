@@ -5,7 +5,9 @@ from stdin, updates the existing credential stores of:
   - Pi agent profile          (~/.pi/agent/auth.json)
   - Gentle Shell agent home   (~/.gentle-shell/agent/auth.json), including
                               shared/linked Pi homes
-  - Hermes profile            (~/.hermes/.env, OPENCODE_GO_API_KEY)
+  - Hermes profile            (POSIX: ~/.hermes/.env; Windows: non-empty
+                              HERMES_HOME, else %LOCALAPPDATA%\\hermes, else
+                              .hermes fallback; OPENCODE_GO_API_KEY)
   - Token Bar preferences     (~/.config/token-bar/credentials.json,
                               opencodeGoKey)
   - OpenCode auth profile     (~/.local/share/opencode/auth.json,
@@ -134,6 +136,10 @@ def _resolve_home(home):
     return Path(os.path.abspath(os.path.expanduser(str(raw))))
 
 
+def _is_windows():
+    return os.name == "nt"
+
+
 def _valid_token(token):
     return isinstance(token, str) and _TOKEN_RE.fullmatch(token) is not None
 
@@ -176,6 +182,37 @@ def _ensure_safe_profile_dir(path, home):
         raise ClientFailure("symlink_refused")
     current = home
     for part in relative.parts:
+        current = current / part
+        info = _lstat_or_none(current)
+        if info is None:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            raise ClientFailure("symlink_refused")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ClientFailure("not_a_directory")
+    return True
+
+
+def _ensure_safe_absolute_profile_dir(path):
+    text = os.fspath(path)
+    parts = path.parts[1:]
+    if (
+        not path.is_absolute()
+        or not parts
+        or "\x00" in text
+        or text.startswith(("\\\\", "//"))
+        or any(part in (".", "..") for part in parts)
+    ):
+        raise ClientFailure("symlink_refused")
+    if os.name == "nt" and (
+        len(text) < 3
+        or not text[0].isalpha()
+        or text[1] != ":"
+        or text[2] not in "\\/"
+    ):
+        raise ClientFailure("symlink_refused")
+    current = Path(path.anchor)
+    for part in parts:
         current = current / part
         info = _lstat_or_none(current)
         if info is None:
@@ -579,13 +616,35 @@ def _update_hermes_env(raw, token):
     return content
 
 
-def _process_hermes(home, token):
-    hermes_dir = home / ".hermes"
-    try:
-        exists = _ensure_safe_profile_dir(hermes_dir, home)
-    except ClientFailure as exc:
-        return _client("failed", exc.reason)
-    if not exists:
+def _process_hermes(home, token, windows=None, env=None):
+    if windows is None:
+        windows = _is_windows()
+    if env is None:
+        env = os.environ
+    explicit_override = bool(windows and env.get("HERMES_HOME"))
+    if explicit_override:
+        candidates = [Path(env["HERMES_HOME"])]
+    elif windows:
+        candidates = [
+            home / "AppData" / "Local" / "hermes",
+            home / ".hermes",
+        ]
+    else:
+        candidates = [home / ".hermes"]
+    hermes_dir = None
+    for candidate in candidates:
+        try:
+            exists = (
+                _ensure_safe_absolute_profile_dir(candidate)
+                if explicit_override
+                else _ensure_safe_profile_dir(candidate, home)
+            )
+        except ClientFailure as exc:
+            return _client("failed", exc.reason)
+        if exists:
+            hermes_dir = candidate
+            break
+    if hermes_dir is None:
         return _client("skipped", "profile_missing")
     try:
         env_path = hermes_dir / ".env"
