@@ -7,10 +7,9 @@
 //! results, or `Debug` output.
 
 use crate::receiver::{self, ClientReport, Reason, Report, ReportResult, Status};
-use crate::store::{
-    normalize_account_name, KeyringError, StoredAccount, TokenStore, WindowsCredentialBackend,
-    WindowsCredentialStore,
-};
+use crate::store::{normalize_account_name, KeyringError, StoredAccount};
+#[cfg(windows)]
+use crate::store::{TokenStore, WindowsCredentialBackend, WindowsCredentialStore};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -25,7 +24,8 @@ pub const CLIENT_NAMES: [&str; 6] = [
     "OpenCode",
     "Rune",
 ];
-pub const RESTART_GUIDANCE: &str = "Restart Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune, including any running Hermes gateway, or open a new session so updated clients load the saved token.";
+const TOKEN_BAR_CLIENT: &str = "Token Bar";
+pub const RESTART_GUIDANCE: &str = "Restart Pi, Gentle Shell, Hermes, OpenCode, and Rune (including any Hermes gateway) or open a new session so updated clients load the saved token. Token Bar is Linux-only and not applicable on Windows.";
 
 const NAME_RULE: &str =
     "Account name: use 1-200 characters without control or direction-override characters.";
@@ -66,6 +66,7 @@ pub trait DesktopStore: Send {
     ) -> Result<(), KeyringError>;
 }
 
+#[cfg(windows)]
 impl<B: WindowsCredentialBackend + Send> DesktopStore for WindowsCredentialStore<B> {
     fn load_accounts(&mut self) -> Result<Vec<StoredAccount>, KeyringError> {
         <Self as TokenStore>::load_accounts(self)
@@ -109,6 +110,7 @@ pub trait ApplyDispatch: Send + Sync {
 
 pub struct SystemApplyDispatch;
 
+#[cfg(windows)]
 impl ApplyDispatch for SystemApplyDispatch {
     fn apply(&self, token: &str) -> Result<Report, ()> {
         Ok(receiver::apply_current_user(token))
@@ -419,17 +421,26 @@ fn failure_detail(reason: Reason, is_rune: bool) -> String {
 /// Convert one typed client report into fixed user-facing English text.
 pub fn describe_client(client: &'static str, report: &ClientReport) -> ClientOutcome {
     let is_rune = client == "Rune";
-    let status_label = match report.status {
-        Status::Updated => "Updated",
-        Status::Skipped => "Skipped",
-        Status::Failed => "Failed",
-    };
-    let detail = match report.status {
-        Status::Updated if report.reason == Reason::SharedWithPi => {
-            "Shared with the updated Pi profile.".to_string()
+    let is_token_bar = client == TOKEN_BAR_CLIENT;
+    let status_label = if is_token_bar {
+        "Not applicable"
+    } else {
+        match report.status {
+            Status::Updated => "Updated",
+            Status::Skipped => "Skipped",
+            Status::Failed => "Failed",
         }
-        Status::Updated => "The saved token was written for this client.".to_string(),
-        Status::Skipped | Status::Failed => failure_detail(report.reason, is_rune),
+    };
+    let detail = if is_token_bar {
+        "Token Bar is Linux-only (GNOME Shell) and is not applicable on this Windows PC.".to_string()
+    } else {
+        match report.status {
+            Status::Updated if report.reason == Reason::SharedWithPi => {
+                "Shared with the updated Pi profile.".to_string()
+            }
+            Status::Updated => "The saved token was written for this client.".to_string(),
+            Status::Skipped | Status::Failed => failure_detail(report.reason, is_rune),
+        }
     };
     ClientOutcome {
         client,
@@ -457,7 +468,7 @@ fn build_results(account_name: &str, result: Result<Report, ()>) -> ResultsView 
                 outcome: OverallOutcome::Failed,
                 full_success: false,
                 summary: format!(
-                    "Failed — account \"{}\" did not update this Windows PC",
+                    "Failed — account \"{}\" confirmed no local client updated",
                     account_name
                 ),
                 detail: "Not full success. No local client is confirmed as updated. Check the saved account and try again."
@@ -485,8 +496,12 @@ fn build_results(account_name: &str, result: Result<Report, ()>) -> ResultsView 
     } else {
         None
     };
-    let all_updated = rows.iter().all(|row| row.status == Status::Updated);
-    let any_updated = rows.iter().any(|row| row.status == Status::Updated);
+    let any_updated = rows
+        .iter()
+        .any(|row| row.client != TOKEN_BAR_CLIENT && row.status == Status::Updated);
+    let applicable_failed = rows
+        .iter()
+        .any(|row| row.client != TOKEN_BAR_CLIENT && row.status == Status::Failed);
     let consistent = report.is_consistent();
     let restart_guidance = if any_updated && consistent {
         Some(RESTART_GUIDANCE)
@@ -502,29 +517,20 @@ fn build_results(account_name: &str, result: Result<Report, ()>) -> ResultsView 
                 "Unverified result — account \"{}\" was not treated as a full update",
                 account_name
             ),
-            "The result could not be verified. This is not full success; review the six outcomes below."
+            "The result could not be verified. This is not full success; review the client outcomes below."
                 .to_string(),
         )
-    } else if report.result == ReportResult::Updated && all_updated {
+    } else if report.result == ReportResult::Updated
+        || (report.result == ReportResult::Partial && !applicable_failed)
+    {
         (
             OverallOutcome::Updated,
             true,
             format!(
-                "Complete — account \"{}\" updated all six local clients on this Windows PC",
+                "Complete — account \"{}\" updated every present Windows local client",
                 account_name
             ),
-            "All six local clients were updated with the saved token on this Windows PC."
-                .to_string(),
-        )
-    } else if report.result == ReportResult::Updated && !all_updated {
-        (
-            OverallOutcome::Partial,
-            false,
-            format!(
-                "Partial — account \"{}\" did not update all six local clients",
-                account_name
-            ),
-            "Not all six local clients were updated; this is not full success. Review the six outcomes below."
+            "Every present Windows local client was updated with the saved token; missing or skipped clients do not block Complete. Token Bar is Linux-only and not applicable on Windows."
                 .to_string(),
         )
     } else if report.result == ReportResult::Partial {
@@ -532,10 +538,10 @@ fn build_results(account_name: &str, result: Result<Report, ()>) -> ResultsView 
             OverallOutcome::Partial,
             false,
             format!(
-                "Partial — account \"{}\" did not update all six local clients",
+                "Partial — account \"{}\" is not full success; at least one present Windows local client failed",
                 account_name
             ),
-            "Not all six local clients were updated; this is not full success. Review the six outcomes below."
+            "This is not full success; at least one present Windows local client failed or could not be updated. Token Bar is Linux-only and not applicable on Windows. Review the client outcomes below."
                 .to_string(),
         )
     } else if report.result == ReportResult::Failed {
@@ -543,10 +549,11 @@ fn build_results(account_name: &str, result: Result<Report, ()>) -> ResultsView 
             OverallOutcome::Failed,
             false,
             format!(
-                "Failed — account \"{}\" did not update this Windows PC",
+                "Failed — account \"{}\" confirmed no local client updated",
                 account_name
             ),
-            "No local client is confirmed as updated. Review the six outcomes below.".to_string(),
+            "No local client is confirmed as updated. Token Bar is Linux-only and not applicable on Windows. Review the client outcomes below."
+                .to_string(),
         )
     } else if report.result == ReportResult::NoProfiles {
         (
@@ -556,7 +563,8 @@ fn build_results(account_name: &str, result: Result<Report, ()>) -> ResultsView 
                 "No profiles found — nothing was updated for account \"{}\"",
                 account_name
             ),
-            "No existing supported local profiles were found on this Windows PC.".to_string(),
+            "No existing supported local profiles were found on this Windows PC. Token Bar is Linux-only and not applicable on Windows."
+                .to_string(),
         )
     } else {
         (
@@ -589,6 +597,7 @@ fn build_results(account_name: &str, result: Result<Report, ()>) -> ResultsView 
 }
 
 impl DesktopModel {
+    #[cfg(windows)]
     pub fn new() -> Self {
         let store = WindowsCredentialStore::new();
         Self::with_store_and_dispatch(Box::new(store), Arc::new(SystemApplyDispatch))
@@ -719,7 +728,7 @@ impl DesktopModel {
     pub fn confirmation_text(&self) -> Option<String> {
         self.confirmation.as_ref().map(|context| {
             format!(
-                "Apply saved account \"{}\" to this Windows PC?\n\nThis will update the six local clients on this Windows PC only: Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune.\n\nRune uses its registered local service on this PC. The token value is never shown. Nothing has been applied yet.\n\nChoose Yes to apply now, or No to cancel.",
+                "Apply saved account \"{}\" to this Windows PC?\n\nThis will update the Windows-applicable local clients on this Windows PC only: Pi, Gentle Shell, Hermes, OpenCode, and Rune. Token Bar is Linux-only and not applicable on Windows.\n\nRune uses its registered local service on this PC. The token value is never shown. Nothing has been applied yet.\n\nChoose Yes to apply now, or No to cancel.",
                 context.name
             )
         })
@@ -1210,6 +1219,7 @@ impl DesktopModel {
     }
 }
 
+#[cfg(windows)]
 impl Default for DesktopModel {
     fn default() -> Self {
         Self::new()

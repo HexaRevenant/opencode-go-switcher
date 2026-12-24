@@ -77,12 +77,12 @@ const CLASS_NAME: &str = "OpenCodeGoSwitcherLocalWindow";
 const STORE_READY_TEXT: &str = "Saved accounts live in Windows Credential Manager for this Windows user only. This window updates only this Windows PC; no other computers are contacted.";
 const EMPTY_ACCOUNTS_TEXT: &str =
     "No saved accounts yet. Enter an account name and token above, then click Add account.";
-const SUBTITLE_TEXT: &str = "Update the saved OpenCode Go token for the six local clients on this Windows PC: Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune. No other computers are contacted.";
+const SUBTITLE_TEXT: &str = "Update the saved OpenCode Go token on this Windows PC for Pi, Gentle Shell, Hermes, OpenCode, and Rune. Token Bar is Linux-only and not applicable on Windows. No other computers are contacted.";
 const TOKEN_NOTE_TEXT: &str =
     "Token stays masked and is never shown in titles, messages, or results.";
 const UPDATE_NOTE_TEXT: &str = "Update selected token uses the Token (masked) field above. Clear Account name first to avoid overwriting a new account.";
 const NO_RESULTS_SUMMARY: &str = "No results yet.";
-const NO_RESULTS_DETAIL: &str = "Apply the selected saved account to update Pi, Gentle Shell, Hermes, Token Bar, OpenCode, and Rune on this Windows PC only.";
+const NO_RESULTS_DETAIL: &str = "Apply the selected saved account to update Pi, Gentle Shell, Hermes, OpenCode, and Rune on this Windows PC only. Token Bar is Linux-only and not applicable on Windows.";
 const NO_RESULT_ROW: &str = "No result yet.";
 const WAITING_ROW: &str = "Waiting for result…";
 const CONFIRM_TITLE: &str = "Confirm local update";
@@ -1067,7 +1067,7 @@ unsafe fn update_texts(state: &WindowState) {
         set_text(
             controls.result_summary,
             &format!(
-                "Updating six local clients with account \"{}\" on this Windows PC…",
+                "Updating Windows-applicable local clients with account \"{}\" on this Windows PC…",
                 name
             ),
         );

@@ -4,16 +4,41 @@
 //! real Windows Credential Manager entry, credential, profile, network, or
 //! installed executable.
 
-#![cfg(all(windows, feature = "desktop"))]
+#![cfg(feature = "desktop")]
 
+#[cfg(not(windows))]
+mod receiver {
+    pub use opencode_go_switcher::receiver::*;
+}
+#[cfg(not(windows))]
+mod store {
+    pub use opencode_go_switcher::store::*;
+}
+#[cfg(not(windows))]
+#[path = "../src/windows_desktop/model.rs"]
+mod model_src;
+
+#[cfg(windows)]
 use opencode_go_switcher::receiver::{
     ClientReport, Clients, Reason, Report, ReportResult, Schema, Status,
 };
+#[cfg(not(windows))]
+use crate::receiver::{ClientReport, Clients, Reason, Report, ReportResult, Schema, Status};
+#[cfg(windows)]
 use opencode_go_switcher::store::{KeyringError, StoredAccount, TokenStore};
+#[cfg(not(windows))]
+use crate::store::{KeyringError, StoredAccount, TokenStore};
+#[cfg(windows)]
 use opencode_go_switcher::windows_desktop::model::{
     describe_client, ApplyDispatch, DesktopModel, DesktopStore, DispatchOutcome, FocusTarget,
-    OverallOutcome,
+    OverallOutcome, RESTART_GUIDANCE,
 };
+#[cfg(not(windows))]
+use crate::model_src::{
+    describe_client, ApplyDispatch, DesktopModel, DesktopStore, DispatchOutcome, FocusTarget,
+    OverallOutcome, RESTART_GUIDANCE,
+};
+#[cfg(windows)]
 use opencode_go_switcher::windows_desktop::ui::{
     compute_layout, run_with, DEFAULT_CLIENT_HEIGHT, DEFAULT_CLIENT_WIDTH, ID_ACCOUNT_LIST,
     ID_ADD_BUTTON, ID_APPLY_BUTTON, ID_NAME_EDIT, ID_RENAME_BUTTON, ID_RENAME_EDIT, ID_TOKEN_EDIT,
@@ -21,9 +46,13 @@ use opencode_go_switcher::windows_desktop::ui::{
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
 use std::thread::{self, JoinHandle};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, GetDlgItem, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SendMessageW, GUITHREADINFO,
@@ -911,25 +940,35 @@ fn partial_failed_no_profiles_and_transport_never_report_full_success() {
     let mut model = model_with(&store, &dispatch);
     let _ = model.select_account("slot-a");
 
-    let five_of_six = report_for(Clients {
+    let missing_profiles = report_for(Clients {
         pi: client(Status::Updated, Reason::Updated),
-        gentle_shell: client(Status::Updated, Reason::Updated),
-        hermes: client(Status::Updated, Reason::Updated),
-        token_bar: client(Status::Updated, Reason::Updated),
+        gentle_shell: client(Status::Updated, Reason::SharedWithPi),
+        hermes: client(Status::Skipped, Reason::ProfileMissing),
+        token_bar: client(Status::Skipped, Reason::ProfileMissing),
         opencode: client(Status::Updated, Reason::Updated),
         rune: client(Status::Skipped, Reason::ProfileMissing),
     });
-    apply_selected(&mut model, &dispatch, Ok(five_of_six));
-    let partial = model.results().expect("partial results");
-    assert_eq!(partial.outcome, OverallOutcome::Partial);
-    assert!(!partial.full_success);
-    assert!(!partial.summary.contains("Complete"));
-    assert!(partial.summary.contains("Partial"));
-    assert!(partial.summary.contains("Alpha"));
-    assert!(partial.detail.to_lowercase().contains("not full success"));
-    assert_eq!(partial.rows.len(), 6);
+    apply_selected(&mut model, &dispatch, Ok(missing_profiles));
+    let complete = model.results().expect("complete results with missing profiles");
+    assert_eq!(complete.outcome, OverallOutcome::Updated);
+    assert!(complete.full_success);
+    assert!(complete.summary.contains("Complete"));
+    assert!(complete.summary.contains("Alpha"));
+    assert!(!complete.summary.contains("apply again"));
+    assert!(!complete.summary.contains("all six"));
+    assert!(!complete.summary.to_lowercase().contains("six local"));
+    assert!(!complete.summary.contains("Hermes"));
+    assert!(!complete.summary.contains("Rune"));
+    assert!(!complete.summary.contains("Token Bar"));
+    assert!(!complete.summary.contains("updated all"));
+    assert!(complete.detail.contains("Present Windows") || complete.detail.contains("present Windows"));
+    assert!(complete.detail.contains("Token Bar"));
+    assert!(complete.detail.contains("Linux-only"));
+    assert!(complete.detail.contains("not applicable"));
+    assert!(!complete.detail.to_lowercase().contains("not full success"));
+    assert_eq!(complete.rows.len(), 6);
     assert_eq!(
-        partial.rows.iter().map(|r| r.client).collect::<Vec<_>>(),
+        complete.rows.iter().map(|r| r.client).collect::<Vec<_>>(),
         vec![
             "Pi",
             "Gentle Shell",
@@ -939,6 +978,48 @@ fn partial_failed_no_profiles_and_transport_never_report_full_success() {
             "Rune"
         ]
     );
+    assert_eq!(complete.rows[3].status_label, "Not applicable");
+    assert!(complete.rows[3].detail.contains("Linux-only"));
+    assert!(!complete.rows[3].detail.contains("Existing profile is missing"));
+    assert_eq!(complete.rows[5].status, Status::Skipped);
+    assert!(complete.rows[5].detail.contains("Open Rune"));
+    assert!(complete
+        .rune_guidance
+        .as_deref()
+        .unwrap_or("")
+        .contains("Open Rune"));
+    let restart = complete.restart_guidance.expect("restart guidance");
+    assert!(restart.to_lowercase().contains("restart"));
+    assert!(restart.contains("Hermes gateway"));
+    assert!(restart.contains("Token Bar"));
+    assert!(restart.contains("Linux-only"));
+    assert!(restart.contains("OpenCode"));
+    assert!(restart.to_lowercase().contains("new session"));
+    assert!(!restart.contains("all six"));
+
+    let partial_report = report_for(Clients {
+        pi: client(Status::Updated, Reason::Updated),
+        gentle_shell: client(Status::Updated, Reason::Updated),
+        hermes: client(Status::Failed, Reason::CorruptEnv),
+        token_bar: client(Status::Skipped, Reason::ProfileMissing),
+        opencode: client(Status::Updated, Reason::Updated),
+        rune: client(Status::Skipped, Reason::ProfileMissing),
+    });
+    apply_selected(&mut model, &dispatch, Ok(partial_report));
+    let partial = model.results().expect("partial results with failed client");
+    assert_eq!(partial.outcome, OverallOutcome::Partial);
+    assert!(!partial.full_success);
+    assert!(!partial.summary.contains("Complete"));
+    assert!(partial.summary.contains("Partial"));
+    assert!(partial.summary.contains("Alpha"));
+    assert!(partial.summary.contains("not full success"));
+    assert!(partial.summary.contains("at least one present Windows local client failed"));
+    assert!(!partial.summary.contains("Hermes"));
+    assert!(partial.detail.to_lowercase().contains("not full success"));
+    assert!(partial.detail.contains("Token Bar"));
+    assert!(partial.detail.contains("Linux-only"));
+    assert_eq!(partial.rows.len(), 6);
+    assert!(partial.rows[2].detail.contains(".env"));
     assert!(partial.rows[5].detail.contains("Open Rune"));
     assert!(partial
         .rune_guidance
@@ -949,12 +1030,13 @@ fn partial_failed_no_profiles_and_transport_never_report_full_success() {
     assert!(restart.to_lowercase().contains("restart"));
     assert!(restart.contains("Hermes gateway"));
     assert!(restart.contains("Token Bar"));
+    assert!(restart.contains("Linux-only"));
     assert!(restart.contains("OpenCode"));
     assert!(restart.to_lowercase().contains("new session"));
-
+    assert!(!restart.contains("all six"));
     let failed = report_for(Clients {
         pi: client(Status::Failed, Reason::CorruptJson),
-        gentle_shell: client(Status::Failed, Reason::LinkedToMissingPi),
+        gentle_shell: client(Status::Failed, Reason::SharedProfileFailed),
         hermes: client(Status::Failed, Reason::CorruptEnv),
         token_bar: client(Status::Failed, Reason::AmbiguousCredential),
         opencode: client(Status::Failed, Reason::SymlinkRefused),
@@ -965,11 +1047,26 @@ fn partial_failed_no_profiles_and_transport_never_report_full_success() {
     assert_eq!(view.outcome, OverallOutcome::Failed);
     assert!(!view.full_success);
     assert!(!view.summary.contains("Complete"));
+    assert!(view.summary.contains("no local client updated"));
+    assert!(!view.summary.contains("Hermes"));
     assert!(view.restart_guidance.is_none());
     assert!(view.rows.iter().all(|row| row.status == Status::Failed));
     assert!(view.rows[0].detail.contains("JSON"));
     assert!(view.rows[2].detail.contains(".env"));
     assert!(view.rows[5].detail.contains("local service"));
+
+    let inconsistent = Report {
+        schema: Schema::V3,
+        ok: false,
+        result: ReportResult::Failed,
+        exit_code: ReportResult::Failed.exit_code(),
+        clients: clients_all(Status::Skipped, Reason::NotAttempted),
+    };
+    apply_selected(&mut model, &dispatch, Ok(inconsistent));
+    let view = model.results().unwrap();
+    assert_eq!(view.outcome, OverallOutcome::Failed);
+    assert!(view.summary.contains("Unverified result"));
+    assert!(!view.full_success);
 
     let no_profiles = report_for(clients_all(Status::Skipped, Reason::ProfileMissing));
     apply_selected(&mut model, &dispatch, Ok(no_profiles));
@@ -977,6 +1074,7 @@ fn partial_failed_no_profiles_and_transport_never_report_full_success() {
     assert_eq!(view.outcome, OverallOutcome::NoProfiles);
     assert!(!view.full_success);
     assert!(view.summary.contains("No profiles"));
+    assert!(view.detail.contains("Token Bar"));
     assert!(view.restart_guidance.is_none());
     assert!(view.rows.iter().all(|row| row.status == Status::Skipped));
     assert!(view.rune_guidance.is_some());
@@ -1001,7 +1099,75 @@ fn partial_failed_no_profiles_and_transport_never_report_full_success() {
     assert!(!view.full_success);
     assert!(view.rows.iter().all(|row| row.status == Status::Failed));
     assert!(view.summary.contains("Alpha"));
+    assert!(view.summary.contains("no local client updated"));
     assert!(view.restart_guidance.is_none());
+}
+
+#[test]
+fn token_bar_row_is_not_applicable_and_never_claims_a_missing_profile() {
+    for (status, reason) in [
+        (Status::Skipped, Reason::ProfileMissing),
+        (Status::Updated, Reason::Updated),
+        (Status::Failed, Reason::CorruptJson),
+    ] {
+        let outcome = describe_client("Token Bar", &client(status, reason));
+        assert_eq!(outcome.status_label, "Not applicable");
+        assert!(outcome.detail.contains("Token Bar"));
+        assert!(outcome.detail.contains("Linux-only"));
+        assert!(outcome.detail.contains("not applicable"));
+        assert!(!outcome.detail.contains("Existing profile is missing"));
+        assert!(!outcome.display_text().contains("Skipped"));
+    }
+}
+
+#[test]
+fn token_bar_failure_does_not_block_complete() {
+    let store = FakeStore::with_accounts(&[("slot-a", "Alpha", TOKEN_A)]);
+    let dispatch = FakeDispatch::new();
+    let mut model = model_with(&store, &dispatch);
+    let _ = model.select_account("slot-a");
+    let report = report_for(Clients {
+        pi: client(Status::Updated, Reason::Updated),
+        gentle_shell: client(Status::Skipped, Reason::ProfileMissing),
+        hermes: client(Status::Skipped, Reason::ProfileMissing),
+        token_bar: client(Status::Failed, Reason::AmbiguousCredential),
+        opencode: client(Status::Skipped, Reason::ProfileMissing),
+        rune: client(Status::Skipped, Reason::ProfileMissing),
+    });
+    assert_eq!(report.result, ReportResult::Partial);
+    apply_selected(&mut model, &dispatch, Ok(report));
+    let view = model.results().expect("complete despite token bar failure");
+    assert_eq!(view.outcome, OverallOutcome::Updated);
+    assert!(view.full_success);
+    assert!(view.summary.contains("Complete"));
+    assert_eq!(view.rows[3].status_label, "Not applicable");
+    assert!(view.restart_guidance.is_some());
+}
+
+#[test]
+fn windows_copy_names_applicable_clients_and_token_bar_not_applicable() {
+    let store = FakeStore::with_accounts(&[("slot-a", "Alpha", TOKEN_A)]);
+    let dispatch = FakeDispatch::new();
+    let mut model = model_with(&store, &dispatch);
+    let _ = model.select_account("slot-a");
+    let confirmation = confirmation_text(&mut model);
+    for name in ["Pi", "Gentle Shell", "Hermes", "OpenCode", "Rune"] {
+        assert!(confirmation.contains(name), "confirmation missing {name}");
+    }
+    assert!(confirmation.contains("Token Bar"));
+    assert!(confirmation.contains("Linux-only"));
+    assert!(confirmation.contains("not applicable"));
+    assert!(!confirmation.contains("six local clients"));
+    assert!(!confirmation.contains("all six"));
+
+    let restart = RESTART_GUIDANCE;
+    for name in ["Pi", "Gentle Shell", "Hermes", "OpenCode", "Rune"] {
+        assert!(restart.contains(name), "restart guidance missing {name}");
+    }
+    assert!(restart.contains("Token Bar"));
+    assert!(restart.contains("Linux-only"));
+    assert!(restart.contains("not applicable"));
+    assert!(!restart.contains("all six"));
 }
 
 #[test]
@@ -1166,6 +1332,7 @@ fn results_clear_and_tie_to_account_on_selection_change_and_reload() {
     assert!(model.results().is_none());
 }
 
+#[cfg(windows)]
 #[test]
 fn layout_keeps_controls_and_six_rows_inside_at_minimum_and_resized_sizes() {
     for (width, height) in [
@@ -1216,6 +1383,7 @@ fn layout_keeps_controls_and_six_rows_inside_at_minimum_and_resized_sizes() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn native_window_smoke_creates_controls_without_preselection_and_uses_embedded_icon() {
     use opencode_go_switcher::windows_desktop::WINDOW_TITLE;
@@ -1363,15 +1531,18 @@ fn native_window_smoke_creates_controls_without_preselection_and_uses_embedded_i
     assert_eq!(result, Ok(()));
 }
 
+#[cfg(windows)]
 fn control_enabled(hwnd: HWND) -> bool {
     unsafe { (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_DISABLED as isize) == 0 }
 }
 
+#[cfg(windows)]
 struct SmokeGuard {
     join: JoinHandle<Result<(), String>>,
     hwnd: HWND,
 }
 
+#[cfg(windows)]
 impl SmokeGuard {
     fn new(join: JoinHandle<Result<(), String>>) -> Self {
         Self {
@@ -1394,6 +1565,7 @@ impl SmokeGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for SmokeGuard {
     fn drop(&mut self) {
         self.close();
@@ -1402,6 +1574,7 @@ impl Drop for SmokeGuard {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn collect_child_text(
     hwnd: HWND,
     lparam: LPARAM,
@@ -1418,6 +1591,7 @@ unsafe extern "system" fn collect_child_text(
     1
 }
 
+#[cfg(windows)]
 unsafe fn collect_child_texts(hwnd: HWND, texts: &mut Vec<String>) {
     let _ = &mut *texts;
     let mut title = vec![0u16; 512];
